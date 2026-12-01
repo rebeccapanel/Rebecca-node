@@ -74,15 +74,48 @@ func (s *Server) issueCertificate(identifier, email string) ([]byte, []byte, err
 		return nil, nil, fmt.Errorf("register ACME account: %w", err)
 	}
 	account.registration = registered
-	resource, err := client.Certificate.Obtain(certificate.ObtainRequest{
-		Domains: []string{identifier},
-		Profile: certificateProfile(identifier),
-		Bundle:  true,
-	})
+	resource, err := obtainCertificate(client, identifier)
 	if err != nil {
 		return nil, nil, fmt.Errorf("obtain certificate for %s with HTTP-01 on port 80: %w", identifier, err)
 	}
 	return resource.Certificate, resource.PrivateKey, nil
+}
+
+func obtainCertificate(client *lego.Client, identifier string) (*certificate.Resource, error) {
+	if net.ParseIP(identifier) == nil {
+		return client.Certificate.Obtain(certificate.ObtainRequest{
+			Domains: []string{identifier},
+			Bundle:  true,
+		})
+	}
+	key, csr, err := newIPCertificateRequest(identifier)
+	if err != nil {
+		return nil, err
+	}
+	return client.Certificate.ObtainForCSR(certificate.ObtainForCSRRequest{
+		CSR:        csr,
+		PrivateKey: key,
+		Bundle:     true,
+		Profile:    certificateProfile(identifier),
+	})
+}
+
+// Let's Encrypt rejects a CSR that carries an IP address in the Common Name,
+// so an IP certificate request names the address only in the SAN.
+func newIPCertificateRequest(ip string) (crypto.PrivateKey, *x509.CertificateRequest, error) {
+	key, err := certcrypto.GeneratePrivateKey(certcrypto.EC256)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate certificate key: %w", err)
+	}
+	der, err := certcrypto.CreateCSR(key, certcrypto.CSROptions{SAN: []string{ip}})
+	if err != nil {
+		return nil, nil, fmt.Errorf("create certificate request: %w", err)
+	}
+	csr, err := x509.ParseCertificateRequest(der)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse certificate request: %w", err)
+	}
+	return key, csr, nil
 }
 
 func certificateProfile(identifier string) string {
