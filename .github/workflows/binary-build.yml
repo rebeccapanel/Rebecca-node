@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: amnezia-vpn/amneziawg-go
-          ref: b5928efb6ca19f0153958460c3d141f04abc5c2e
+          ref: 08fe3d33bbb116be09a6183d02609311b8b0c9e8
           path: amneziawg-go
       - uses: actions/checkout@v4
         with:

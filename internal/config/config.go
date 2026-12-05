@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const NodeVersionFallback = "1.7.0"
+const NodeVersionFallback = "1.9.0"
 
 type Settings struct {
 	AppName     string

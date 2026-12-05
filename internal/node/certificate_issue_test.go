@@ -1,6 +1,7 @@
 package node
 
 import (
+	"net"
 	"path/filepath"
 	"testing"
 )
@@ -33,5 +34,21 @@ func TestLoadOrCreateACMEAccountKeyIsStable(t *testing.T) {
 	}
 	if first.D.Cmp(second.D) != 0 {
 		t.Fatal("ACME account key changed between loads")
+	}
+}
+
+func TestIPCertificateRequestHasNoCommonName(t *testing.T) {
+	_, csr, err := newIPCertificateRequest("203.0.113.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if csr.Subject.CommonName != "" || len(csr.DNSNames) != 0 {
+		t.Fatalf("request names %q and %v, want only the IP SAN", csr.Subject.CommonName, csr.DNSNames)
+	}
+	if len(csr.IPAddresses) != 1 || !csr.IPAddresses[0].Equal(net.ParseIP("203.0.113.10")) {
+		t.Fatalf("request IPs = %v", csr.IPAddresses)
+	}
+	if err := csr.CheckSignature(); err != nil {
+		t.Fatal(err)
 	}
 }
