@@ -372,16 +372,17 @@ func (s *controlTransportServer) reconcileJobs() {
 }
 
 func (s *controlTransportServer) connect(ctx context.Context, profile *nodev1.TransportProfile) {
+	masterTLS, err := controlMasterTLS(profile)
+	if err != nil {
+		s.recordReverseConnectionError(ctx, profile.GetGeneration(), err)
+		return
+	}
 	for delay := time.Second; ctx.Err() == nil; {
-		connected, err := s.serveReverseConnection(ctx, profile)
+		connected, err := s.serveReverseConnection(ctx, profile, masterTLS)
 		if connected {
 			delay = time.Second
-		} else if err != nil && ctx.Err() == nil {
-			s.mu.Lock()
-			if _, running := s.jobs[profile.GetGeneration()]; running {
-				s.errors[profile.GetGeneration()] = err.Error()
-			}
-			s.mu.Unlock()
+		} else if err != nil {
+			s.recordReverseConnectionError(ctx, profile.GetGeneration(), err)
 		}
 		timer := time.NewTimer(delay/2 + time.Duration(randv2.Int64N(int64(delay/2))))
 		select {
@@ -394,15 +395,20 @@ func (s *controlTransportServer) connect(ctx context.Context, profile *nodev1.Tr
 	}
 }
 
-func (s *controlTransportServer) serveReverseConnection(ctx context.Context, profile *nodev1.TransportProfile) (bool, error) {
-	conf, err := controlMasterTLS(profile)
-	if err != nil {
-		return false, err
+func (s *controlTransportServer) recordReverseConnectionError(ctx context.Context, generation uint64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, running := s.jobs[generation]; running && ctx.Err() == nil {
+		s.errors[generation] = err.Error()
 	}
+}
+
+func (s *controlTransportServer) serveReverseConnection(ctx context.Context, profile *nodev1.TransportProfile, masterTLS *tls.Config) (bool, error) {
 	identity, _, err := controlIdentity(s.dir)
 	if err != nil {
 		return false, err
 	}
+	conf := masterTLS.Clone()
 	conf.Certificates = []tls.Certificate{identity}
 	deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
 	conn, err := dialReverseTunnel(deadline, profile, conf)
