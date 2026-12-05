@@ -39,27 +39,62 @@ type grpcAPI struct {
 }
 
 func (s *Server) ListenAndServeGRPC() error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	return s.ServeControl(ctx)
+}
+
+func (s *Server) ServeControl(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	tlsConfig, err := loadGRPCServerTLS(s.settings)
 	if err != nil {
 		return err
 	}
-
-	listener, err := net.Listen("tcp", net.JoinHostPort(s.settings.ServiceHost, strconv.Itoa(s.settings.ServicePort)))
+	control, err := openControlTransport(ctx, s.settings.RebeccaDataDir, s.settings.ControlBootstrap)
 	if err != nil {
 		return err
+	}
+	if s.settings.ControlReverseOnly && control.state.Active.GetDirection() != "node_to_master" &&
+		control.state.Pending.GetDirection() != "node_to_master" {
+		return errors.New("reverse-only mode requires a prepared or active reverse profile")
 	}
 
 	grpcServer := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsConfig)),
-		grpc.ChainUnaryInterceptor(s.sessionUnaryInterceptor, s.operations.unaryServerInterceptor),
+		grpc.ChainUnaryInterceptor(control.unary, s.sessionUnaryInterceptor, s.operations.unaryServerInterceptor),
+		grpc.ChainStreamInterceptor(control.stream),
 		grpc.MaxRecvMsgSize(64<<20),
 		grpc.MaxSendMsgSize(64<<20),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 	)
+	defer grpcServer.Stop()
 	s.registerGRPC(grpcServer)
-	go s.notifyMasterReady()
-	return grpcServer.Serve(listener)
+	nodev1.RegisterTransportServiceServer(grpcServer, control)
+	initialDirection := control.state.Active.GetDirection()
+	serveErrors := make(chan error, 2)
+	if !s.settings.ControlReverseOnly {
+		listener, err := net.Listen("tcp", net.JoinHostPort(s.settings.ServiceHost, strconv.Itoa(s.settings.ServicePort)))
+		if err != nil {
+			return err
+		}
+		go func() { serveErrors <- grpcServer.Serve(&directControlListener{Listener: listener, control: control}) }()
+	}
+	defer control.tunnel.Close()
+	go func() { serveErrors <- grpcServer.Serve(control.tunnel) }()
+	control.mu.Lock()
+	control.reconcileJobs()
+	control.mu.Unlock()
+	if !s.settings.ControlReverseOnly && initialDirection == "master_to_node" {
+		go s.notifyMasterReady()
+	}
+	select {
+	case err := <-serveErrors:
+		return err
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 func (s *Server) sessionUnaryInterceptor(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -1037,7 +1072,11 @@ func (s *Server) grpcConfig(ctx context.Context, req *nodev1.RuntimeConfigReques
 	if configJSON == "" {
 		return nil, status.Error(codes.InvalidArgument, "config_json is required")
 	}
-	cfg, err := xray.NewConfig(configJSON, grpcPeerIP(ctx), s.settings)
+	settings := s.settings
+	if reverseRoute(ctx) > 0 {
+		settings.XrayAPIHost = "127.0.0.1"
+	}
+	cfg, err := xray.NewConfig(configJSON, grpcPeerIP(ctx), settings)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "failed to decode config: "+err.Error())
 	}
@@ -1409,6 +1448,9 @@ func parseBoolField(fields map[string]string, key string) (bool, error) {
 }
 
 func grpcPeerIP(ctx context.Context) string {
+	if reverseRoute(ctx) > 0 {
+		return "127.0.0.1"
+	}
 	info, ok := peer.FromContext(ctx)
 	if !ok || info.Addr == nil {
 		return "127.0.0.1"

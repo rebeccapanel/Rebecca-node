@@ -17,6 +17,7 @@ import (
 
 type usageBuffer struct {
 	mu                     sync.Mutex
+	batchNamespace         string
 	spoolPath              string
 	spoolBuf               []byte
 	nextBatch              uint64
@@ -53,6 +54,11 @@ func newUsageBuffer() *usageBuffer {
 func newPersistentUsageBuffer(spoolPath string) (*usageBuffer, error) {
 	buffer := newUsageBuffer()
 	buffer.spoolPath = spoolPath
+	namespace, err := newUUID()
+	if err != nil {
+		return nil, err
+	}
+	buffer.batchNamespace = namespace
 	if spoolPath == "" {
 		return buffer, nil
 	}
@@ -260,7 +266,7 @@ func (b *usageBuffer) addUsageAndSnapshot(outbounds []xray.OutboundStat, inbound
 		return "", nil, nil
 	}
 	b.nextBatch++
-	batchID := strconv.FormatUint(b.nextBatch, 10)
+	batchID := b.batchID()
 	b.activeOutboundBatch = batchID
 	b.activeOutboundSnapshot = snapshot
 	b.activeInboundSnapshot = inboundSnapshot
@@ -307,7 +313,7 @@ func (b *usageBuffer) addUsersAndSnapshot(samples []xray.UserStat) (string, []xr
 		return "", nil
 	}
 	b.nextBatch++
-	batchID := strconv.FormatUint(b.nextBatch, 10)
+	batchID := b.batchID()
 	b.activeUserBatch = batchID
 	b.activeUserSnapshot = snapshot
 	b.persistBestEffortLocked()
@@ -429,4 +435,12 @@ func parseUserUsageBufferKey(key string) (string, string) {
 		return uid, ""
 	}
 	return uid, string(decoded)
+}
+
+func (b *usageBuffer) batchID() string {
+	sequence := strconv.FormatUint(b.nextBatch, 10)
+	if b.batchNamespace == "" {
+		return sequence
+	}
+	return "v2." + b.batchNamespace + "." + sequence
 }

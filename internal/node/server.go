@@ -668,7 +668,15 @@ func (s *Server) startCachedConfig(restart bool) (resultErr error) {
 		log.Printf("managed proxy reconciliation failed: %v", err)
 		return err
 	}
-	cfg, err := xray.NewConfig(payload.Config, payload.PeerIP, s.settings)
+	settings := s.settings
+	if data, err := os.ReadFile(filepath.Join(settings.RebeccaDataDir, "control-transport.json")); err == nil {
+		var transport savedControlTransport
+		if json.Unmarshal(data, &transport) == nil && transport.Active.GetDirection() == "node_to_master" {
+			settings.XrayAPIHost = "127.0.0.1"
+			payload.PeerIP = "127.0.0.1"
+		}
+	}
+	cfg, err := xray.NewConfig(payload.Config, payload.PeerIP, settings)
 	if err != nil {
 		log.Printf("failed to decode cached config: %v", err)
 		if warning := s.applyHAProxyRuntime(payload.HAProxyRuntime); warning != "" {

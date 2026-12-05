@@ -3,6 +3,8 @@ package node
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -11,17 +13,19 @@ import (
 	appconfig "github.com/rebeccapanel/rebecca-node/internal/config"
 	nodev1 "github.com/rebeccapanel/rebecca-node/internal/proto/node/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestOperationDeduperKeepsBoundedRecentReceiptWindow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "receipts.jsonl")
 	deduper := newOperationDeduper(path)
-	info := &grpc.UnaryServerInfo{FullMethod: "/rebecca.node.v1.NodeRuntimeService/RestartService"}
+	info := &grpc.UnaryServerInfo{FullMethod: nodev1.NodeRuntimeService_RestartRuntime_FullMethodName}
 	handler := func(context.Context, any) (any, error) {
 		return &nodev1.RuntimeActionResponse{Accepted: true}, nil
 	}
 	for i := 0; i < maxOperationReceipts+52; i++ {
-		req := &nodev1.ServiceRestartRequest{OperationId: fmt.Sprintf("operation-%d", i)}
+		req := &nodev1.RuntimeConfigRequest{OperationId: fmt.Sprintf("operation-%d", i)}
 		if _, err := deduper.unaryServerInterceptor(context.Background(), req, info, handler); err != nil {
 			t.Fatal(err)
 		}
@@ -97,5 +101,43 @@ func TestRevisionInterceptorRejectsStaleConfig(t *testing.T) {
 	err := server.validateDesiredRevision(&nodev1.RuntimeConfigRequest{DesiredRevision: 6})
 	if err == nil {
 		t.Fatal("stale revision was accepted")
+	}
+}
+
+func TestHostOperationUncertainIntentSurvivesProcessExit(t *testing.T) {
+	dir := os.Getenv("REBECCA_RECEIPT_CRASH_FIXTURE")
+	if dir == "" {
+		dir = t.TempDir()
+		child := exec.Command(os.Args[0], "-test.run", "^TestHostOperationUncertainIntentSurvivesProcessExit$")
+		child.Env = append(os.Environ(), "REBECCA_RECEIPT_CRASH_FIXTURE="+dir)
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("crash fixture: %v %s", err, output)
+		}
+	}
+	receipt := newOperationDeduper(filepath.Join(dir, "receipts"))
+	info := &grpc.UnaryServerInfo{FullMethod: nodev1.NodeRuntimeService_RestartService_FullMethodName}
+	handler := func(context.Context, any) (any, error) {
+		file, err := os.OpenFile(filepath.Join(dir, "effects"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteString("effect\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if os.Getenv("REBECCA_RECEIPT_CRASH_FIXTURE") != "" {
+			os.Exit(0)
+		}
+		return &nodev1.RuntimeActionResponse{Accepted: true}, nil
+	}
+	_, err := receipt.unaryServerInterceptor(t.Context(), &nodev1.ServiceRestartRequest{OperationId: "same-id"}, info, handler)
+	if status.Code(err) != codes.Aborted {
+		t.Fatalf("receiver should require reconciliation, got %v", err)
+	}
+	output, err := os.ReadFile(filepath.Join(dir, "effects"))
+	if err != nil || string(output) != "effect\n" {
+		t.Fatalf("effect repeated after crash: %q, %v", output, err)
 	}
 }
