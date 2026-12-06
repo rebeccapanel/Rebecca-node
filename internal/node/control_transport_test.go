@@ -2,6 +2,10 @@ package node
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -108,5 +112,70 @@ func TestControlActivationDrainsOldCommandsAndSurvivesRestart(t *testing.T) {
 	}
 	if grpcPeerIP(gateway) != "127.0.0.1" {
 		t.Fatal("proxy peer address leaked into the runtime API rule")
+	}
+}
+
+func TestCancelReverseTunnelWhileAwaitingAdmission(t *testing.T) {
+	certFile, keyFile := writeSelfSignedCert(t, t.TempDir(), "master", []string{"master.test"})
+	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{pair}, NextProtos: []string{controltransport.ALPN},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	received := make(chan error, 1)
+	go func() {
+		conn, err := server.Accept()
+		if err != nil {
+			received <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		var generation [8]byte
+		_, err = io.ReadFull(conn, generation[:])
+		received <- err
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	profile := &nodev1.TransportProfile{MasterEndpoint: server.Addr().String(), Generation: 1}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		conn, err := dialReverseTunnel(ctx, profile, &tls.Config{
+			RootCAs: roots, ServerName: "master.test", NextProtos: []string{controltransport.ALPN},
+		})
+		if conn != nil {
+			_ = conn.Close()
+		}
+		finished <- err
+	}()
+	select {
+	case err := <-received:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("master did not receive generation")
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected canceled admission, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled tunnel still waiting for the admission reply")
 	}
 }

@@ -442,29 +442,40 @@ func dialReverseTunnel(ctx context.Context, profile *nodev1.TransportProfile, co
 		return nil, err
 	}
 	c := tls.Client(raw, conf)
-	deadline, _ := ctx.Deadline()
-	_ = c.SetDeadline(deadline)
-	if err := c.HandshakeContext(ctx); err != nil {
-		_ = c.Close()
+	// Cancellation must interrupt admission even after the TLS handshake has finished.
+	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	err = negotiateReverseTunnel(ctx, c, profile.GetGeneration())
+	stop()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		_ = raw.Close()
 		return nil, err
+	}
+	return c, nil
+}
+
+func negotiateReverseTunnel(ctx context.Context, c *tls.Conn, generation uint64) error {
+	if err := c.HandshakeContext(ctx); err != nil {
+		return err
 	}
 	if c.ConnectionState().NegotiatedProtocol != controltransport.ALPN {
-		_ = c.Close()
-		return nil, errors.New("master did not negotiate the control tunnel protocol")
+		return errors.New("master did not negotiate the control tunnel protocol")
 	}
 	var payload [8]byte
-	binary.BigEndian.PutUint64(payload[:], profile.GetGeneration())
+	binary.BigEndian.PutUint64(payload[:], generation)
 	if _, err := c.Write(payload[:]); err != nil {
-		_ = c.Close()
-		return nil, err
+		return err
 	}
 	var response [1]byte
-	if _, err := io.ReadFull(c, response[:]); err != nil || response[0] != 1 {
-		_ = c.Close()
-		return nil, errors.New("master did not accept the control tunnel")
+	if _, err := io.ReadFull(c, response[:]); err != nil {
+		return fmt.Errorf("read master control tunnel reply: %w", err)
 	}
-	_ = c.SetDeadline(time.Time{})
-	return c, nil
+	if response[0] != 1 {
+		return errors.New("master did not accept the control tunnel")
+	}
+	return nil
 }
 
 type directControlListener struct {
