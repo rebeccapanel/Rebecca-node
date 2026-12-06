@@ -101,7 +101,7 @@ func TestLoadUsesServicePortForGRPCAndKeepsLegacyXrayDefault(t *testing.T) {
 	if settings.ServiceHost != "127.0.0.2" || settings.ServicePort != 63050 {
 		t.Fatalf("unexpected gRPC listener %s:%d", settings.ServiceHost, settings.ServicePort)
 	}
-	if settings.XrayAPIHost != "0.0.0.0" || settings.XrayAPIPort != 63051 {
+	if settings.XrayAPIHost != "127.0.0.1" || settings.XrayAPIPort != 63051 {
 		t.Fatalf("unexpected Xray API listener %s:%d", settings.XrayAPIHost, settings.XrayAPIPort)
 	}
 }

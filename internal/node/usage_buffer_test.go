@@ -635,3 +635,52 @@ func TestUsageBufferConcurrentSnapshotRequestsShareInFlightBatch(t *testing.T) {
 		t.Fatalf("expected queued outbound deltas after ack, got %#v", outboundStats)
 	}
 }
+
+// These success-path helpers keep accounting assertions in the existing tests concise.
+func (b *usageBuffer) add(items []xray.OutboundStat) {
+	if err := b.appendUsage(nil, items, nil); err != nil {
+		panic(err)
+	}
+}
+func (b *usageBuffer) addInbound(items []xray.InboundStat) {
+	if err := b.appendUsage(nil, nil, items); err != nil {
+		panic(err)
+	}
+}
+func (b *usageBuffer) addUsers(items []xray.UserStat) {
+	if err := b.appendUsage(items, nil, nil); err != nil {
+		panic(err)
+	}
+}
+func (b *usageBuffer) addUsageAndSnapshot(out []xray.OutboundStat, in []xray.InboundStat) (string, []xray.OutboundStat, []xray.InboundStat) {
+	id, o, i, err := b.outboundBatch(out, in)
+	if err != nil {
+		panic(err)
+	}
+	return id, o, i
+}
+func (b *usageBuffer) addAndSnapshot(out []xray.OutboundStat) (string, []xray.OutboundStat) {
+	id, o, _ := b.addUsageAndSnapshot(out, nil)
+	return id, o
+}
+func (b *usageBuffer) addUsersAndSnapshot(items []xray.UserStat) (string, []xray.UserStat) {
+	id, u, err := b.userBatch(items)
+	if err != nil {
+		panic(err)
+	}
+	return id, u
+}
+func (b *usageBuffer) ackUsers(id string) bool {
+	u, _, err := b.acknowledge(id, "")
+	if err != nil {
+		panic(err)
+	}
+	return u
+}
+func (b *usageBuffer) ack(id string) bool {
+	_, o, err := b.acknowledge("", id)
+	if err != nil {
+		panic(err)
+	}
+	return o
+}
