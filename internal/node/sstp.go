@@ -3,7 +3,6 @@
 package node
 
 import (
-	"bufio"
 	"crypto/sha1"
 	"crypto/tls"
 	"fmt"
@@ -11,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -326,18 +324,8 @@ func (m *extraVPNManager) collectSSTPUsageLocked() []xray.UserStat {
 	for _, inbound := range filterExtraVPNInbounds(m.runtime.Inbounds, "sstp") {
 		dir := filepath.Join(m.baseDir, "sstp", safeName(inbound.Tag))
 		stats := map[string]int64{}
-		path := filepath.Join(dir, "usage.tsv")
-		if file, err := os.Open(path); err == nil {
-			scanner := bufio.NewScanner(file)
-			for scanner.Scan() {
-				parts := strings.Split(scanner.Text(), "\t")
-				if len(parts) >= 2 {
-					value, _ := strconv.ParseInt(parts[1], 10, 64)
-					stats[parts[0]] += value
-				}
-			}
-			_ = file.Close()
-			_ = os.WriteFile(path, nil, 0o600)
+		for key, value := range drainVPNDisconnects(dir, false) {
+			stats[key.UID] = value
 		}
 		collectPPPLiveUsage(dir, "sstp", stats)
 		for uid, value := range stats {

@@ -1,9 +1,9 @@
 package node
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
-	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -20,6 +20,11 @@ type usageBuffer struct {
 	batchNamespace         string
 	spoolPath              string
 	spoolBuf               []byte
+	dirty                  bool
+	needsLoad              bool
+	recoveryPending        bool
+	lastSpoolSize          int64
+	stage                  *os.File
 	nextBatch              uint64
 	pending                map[string]xray.OutboundStat
 	inbounds               map[string]xray.InboundStat
@@ -54,30 +59,58 @@ func newUsageBuffer() *usageBuffer {
 func newPersistentUsageBuffer(spoolPath string) (*usageBuffer, error) {
 	buffer := newUsageBuffer()
 	buffer.spoolPath = spoolPath
+	err := buffer.load()
+	buffer.needsLoad = err != nil
+	return buffer, err
+}
+
+// Reloading an unreadable spool is restricted to the accounting worker. Other
+// node services stay available, and no new counters overwrite the old file.
+func (buffer *usageBuffer) load() error {
 	namespace, err := newUUID()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	buffer.batchNamespace = namespace
-	if spoolPath == "" {
-		return buffer, nil
+	if buffer.spoolPath == "" {
+		return nil
 	}
 
-	data, err := os.ReadFile(spoolPath)
+	// A fully written recovery copy can remain if installing it at the
+	// canonical path failed. Validate it before replacing anything.
+	ready := buffer.spoolPath + ".ready"
+	if data, err := readUsageSpool(ready); err == nil {
+		if !bytes.HasPrefix(data, []byte(usageSpoolMagic)) {
+			return errUsageSpoolCorrupt
+		}
+		if _, err := decodeUsageSpool(data); err != nil {
+			return err
+		}
+		if err := os.Rename(ready, buffer.spoolPath); err != nil {
+			return err
+		}
+		if err := syncUsageDirectory(buffer.spoolPath); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	data, err := readUsageSpool(buffer.spoolPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return buffer, nil
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(data) == 0 {
-		return buffer, nil
+		return errUsageSpoolCorrupt
 	}
 
 	state, err := decodeUsageSpool(data)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	buffer.lastSpoolSize = int64(len(data))
 	buffer.nextBatch = state.NextBatch
 	buffer.pending = state.Pending
 	if buffer.pending == nil {
@@ -96,11 +129,92 @@ func newPersistentUsageBuffer(spoolPath string) (*usageBuffer, error) {
 	buffer.activeInboundSnapshot = state.ActiveInboundSnapshot
 	buffer.activeUserBatch = state.ActiveUserBatch
 	buffer.activeUserSnapshot = state.ActiveUserSnapshot
-	return buffer, nil
+	return nil
+}
+
+func readUsageSpool(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("usage spool must be a regular file")
+	}
+	return os.ReadFile(path)
+}
+
+// prepare is called before consuming runtime counters. A new private staging
+// file also avoids collisions with old temp files or following temp symlinks.
+func (b *usageBuffer) prepare(reserve bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.needsLoad {
+		if err := b.load(); err != nil {
+			return err
+		}
+		b.needsLoad = false
+	}
+	if b.dirty {
+		if err := b.persistLocked(); err != nil {
+			return err
+		}
+	}
+	if !reserve {
+		return nil
+	}
+	if err := b.openStage(); err != nil {
+		return err
+	}
+	if b.stage != nil {
+		if err := reserveUsageSpace(b.stage, max(4096, b.lastSpoolSize)); err != nil {
+			b.discardStage()
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *usageBuffer) openStage() error {
+	if b.spoolPath == "" || b.stage != nil {
+		return nil
+	}
+	dir := filepath.Dir(b.spoolPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	if b.recoveryPending {
+		if err := os.Rename(b.spoolPath+".ready", b.spoolPath); err != nil {
+			return err
+		}
+		b.recoveryPending = false
+		if err := syncUsageDirectory(b.spoolPath); err != nil {
+			return err
+		}
+	}
+	f, err := os.CreateTemp(dir, ".usage-spool-*")
+	if err == nil {
+		b.stage = f
+	}
+	return err
+}
+
+func (b *usageBuffer) discardStage() {
+	if b.stage != nil {
+		_ = b.stage.Close()
+		_ = os.Remove(b.stage.Name())
+		b.stage = nil
+	}
 }
 
 func (b *usageBuffer) persistLocked() error {
+	if !b.dirty {
+		return nil
+	}
+	if b.needsLoad {
+		return errors.New("usage spool must be restored before writing")
+	}
 	if b.spoolPath == "" {
+		b.dirty = false
 		return nil
 	}
 	state := usageBufferSpool{
@@ -115,21 +229,46 @@ func (b *usageBuffer) persistLocked() error {
 		ActiveUserSnapshot:     b.activeUserSnapshot,
 	}
 	b.spoolBuf = encodeUsageSpool(state, b.spoolBuf)
-	if err := os.MkdirAll(filepath.Dir(b.spoolPath), 0o700); err != nil {
+	if err := b.openStage(); err != nil {
 		return err
 	}
-	tempPath := b.spoolPath + ".tmp"
-	if err := writeFileSync(tempPath, b.spoolBuf, 0o600); err != nil {
+	defer b.discardStage()
+	if _, err := b.stage.Write(b.spoolBuf); err != nil {
 		return err
 	}
-	if err := replaceFile(tempPath, b.spoolPath); err != nil {
+	if err := b.stage.Sync(); err != nil {
 		return err
 	}
-	// fsync the directory so the rename itself is durable: without it a crash
-	// right after the rename can leave the directory entry unwritten and the
-	// spool reverting to its previous contents on the next boot.
-	syncDir(filepath.Dir(b.spoolPath))
+	if err := b.stage.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(b.stage.Name(), b.spoolPath); err != nil {
+		if rescueErr := os.Rename(b.stage.Name(), b.spoolPath+".ready"); rescueErr != nil {
+			return errors.Join(err, rescueErr)
+		}
+		b.stage = nil
+		b.recoveryPending = true
+		return errors.Join(err, syncUsageDirectory(b.spoolPath))
+	}
+	b.stage = nil
+	if err := syncUsageDirectory(b.spoolPath); err != nil {
+		return err
+	}
+	b.lastSpoolSize = int64(len(b.spoolBuf))
+	b.dirty = false
 	return nil
+}
+
+func syncUsageDirectory(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 // writeFileSync writes data to path and fsyncs the file before closing, so the
@@ -164,12 +303,6 @@ func syncDir(dir string) {
 	_ = handle.Close()
 }
 
-func (b *usageBuffer) persistBestEffortLocked() {
-	if err := b.persistLocked(); err != nil {
-		log.Printf("failed to persist usage spool: %v", err)
-	}
-}
-
 func replaceFile(sourcePath, targetPath string) error {
 	if runtime.GOOS == "windows" {
 		_ = os.Remove(targetPath)
@@ -182,6 +315,7 @@ func (b *usageBuffer) addOutboundLocked(samples []xray.OutboundStat) {
 		if sample.Tag == "" || (sample.Up <= 0 && sample.Down <= 0) {
 			continue
 		}
+		b.dirty = true
 		current := b.pending[sample.Tag]
 		current.Tag = sample.Tag
 		current.Up = addUsageCounter(current.Up, sample.Up)
@@ -195,6 +329,7 @@ func (b *usageBuffer) addInboundLocked(samples []xray.InboundStat) {
 		if sample.Tag == "" || (sample.Up <= 0 && sample.Down <= 0) {
 			continue
 		}
+		b.dirty = true
 		current := b.inbounds[sample.Tag]
 		current.Tag = sample.Tag
 		current.Up = addUsageCounter(current.Up, sample.Up)
@@ -216,36 +351,26 @@ func addUsageCounter(current, delta int64) int64 {
 	return current + delta
 }
 
-func (b *usageBuffer) add(samples []xray.OutboundStat) {
+func (b *usageBuffer) appendUsage(users []xray.UserStat, out []xray.OutboundStat, in []xray.InboundStat) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
-	b.addOutboundLocked(samples)
-	b.persistBestEffortLocked()
+	b.addUsersLocked(users)
+	b.addOutboundLocked(out)
+	b.addInboundLocked(in)
+	return b.persistLocked()
 }
 
-func (b *usageBuffer) addInbound(samples []xray.InboundStat) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	b.addInboundLocked(samples)
-	b.persistBestEffortLocked()
-}
-
-func (b *usageBuffer) addAndSnapshot(samples []xray.OutboundStat) (string, []xray.OutboundStat) {
-	batchID, outbounds, _ := b.addUsageAndSnapshot(samples, nil)
-	return batchID, outbounds
-}
-
-func (b *usageBuffer) addUsageAndSnapshot(outbounds []xray.OutboundStat, inbounds []xray.InboundStat) (string, []xray.OutboundStat, []xray.InboundStat) {
+func (b *usageBuffer) outboundBatch(outbounds []xray.OutboundStat, inbounds []xray.InboundStat) (string, []xray.OutboundStat, []xray.InboundStat, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	b.addOutboundLocked(outbounds)
 	b.addInboundLocked(inbounds)
 	if b.activeOutboundBatch != "" {
-		b.persistBestEffortLocked()
-		return b.activeOutboundBatch, outboundSnapshotResult(b.activeOutboundSnapshot), inboundSnapshotResult(b.activeInboundSnapshot)
+		if err := b.persistLocked(); err != nil {
+			return "", nil, nil, err
+		}
+		return b.activeOutboundBatch, outboundSnapshotResult(b.activeOutboundSnapshot), inboundSnapshotResult(b.activeInboundSnapshot), nil
 	}
 
 	snapshot := make(map[string]xray.OutboundStat, len(b.pending))
@@ -263,15 +388,18 @@ func (b *usageBuffer) addUsageAndSnapshot(outbounds []xray.OutboundStat, inbound
 		inboundSnapshot[tag] = item
 	}
 	if len(snapshot) == 0 && len(inboundSnapshot) == 0 {
-		return "", nil, nil
+		return "", nil, nil, b.persistLocked()
 	}
+	b.dirty = true
 	b.nextBatch++
 	batchID := b.batchID()
 	b.activeOutboundBatch = batchID
 	b.activeOutboundSnapshot = snapshot
 	b.activeInboundSnapshot = inboundSnapshot
-	b.persistBestEffortLocked()
-	return batchID, outboundSnapshotResult(snapshot), inboundSnapshotResult(inboundSnapshot)
+	if err := b.persistLocked(); err != nil {
+		return "", nil, nil, err
+	}
+	return batchID, outboundSnapshotResult(snapshot), inboundSnapshotResult(inboundSnapshot), nil
 }
 
 func (b *usageBuffer) addUsersLocked(samples []xray.UserStat) {
@@ -279,27 +407,22 @@ func (b *usageBuffer) addUsersLocked(samples []xray.UserStat) {
 		if sample.UID == "" || sample.Value == 0 {
 			continue
 		}
+		b.dirty = true
 		key := userUsageBufferKey(sample.UID, sample.InboundTag)
 		b.users[key] = addUsageCounter(b.users[key], sample.Value)
 	}
 }
 
-func (b *usageBuffer) addUsers(samples []xray.UserStat) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	b.addUsersLocked(samples)
-	b.persistBestEffortLocked()
-}
-
-func (b *usageBuffer) addUsersAndSnapshot(samples []xray.UserStat) (string, []xray.UserStat) {
+func (b *usageBuffer) userBatch(samples []xray.UserStat) (string, []xray.UserStat, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	b.addUsersLocked(samples)
 	if b.activeUserBatch != "" {
-		b.persistBestEffortLocked()
-		return b.activeUserBatch, userSnapshotResult(b.activeUserSnapshot)
+		if err := b.persistLocked(); err != nil {
+			return "", nil, err
+		}
+		return b.activeUserBatch, userSnapshotResult(b.activeUserSnapshot), nil
 	}
 
 	snapshot := make(map[string]int64, len(b.users))
@@ -310,23 +433,20 @@ func (b *usageBuffer) addUsersAndSnapshot(samples []xray.UserStat) (string, []xr
 		snapshot[uid] = value
 	}
 	if len(snapshot) == 0 {
-		return "", nil
+		return "", nil, b.persistLocked()
 	}
+	b.dirty = true
 	b.nextBatch++
 	batchID := b.batchID()
 	b.activeUserBatch = batchID
 	b.activeUserSnapshot = snapshot
-	b.persistBestEffortLocked()
-	return batchID, userSnapshotResult(snapshot)
+	if err := b.persistLocked(); err != nil {
+		return "", nil, err
+	}
+	return batchID, userSnapshotResult(snapshot), nil
 }
 
-func (b *usageBuffer) ackUsers(batchID string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if batchID == "" || batchID != b.activeUserBatch || b.activeUserSnapshot == nil {
-		return false
-	}
+func (b *usageBuffer) subtractUsers() {
 	for uid, value := range b.activeUserSnapshot {
 		current, exists := b.users[uid]
 		if !exists {
@@ -341,17 +461,9 @@ func (b *usageBuffer) ackUsers(batchID string) bool {
 	}
 	b.activeUserBatch = ""
 	b.activeUserSnapshot = nil
-	b.persistBestEffortLocked()
-	return true
 }
 
-func (b *usageBuffer) ack(batchID string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if batchID == "" || batchID != b.activeOutboundBatch || (b.activeOutboundSnapshot == nil && b.activeInboundSnapshot == nil) {
-		return false
-	}
+func (b *usageBuffer) subtractTraffic() {
 	for tag, item := range b.activeOutboundSnapshot {
 		current, exists := b.pending[tag]
 		if !exists {
@@ -383,8 +495,45 @@ func (b *usageBuffer) ack(batchID string) bool {
 	b.activeOutboundBatch = ""
 	b.activeOutboundSnapshot = nil
 	b.activeInboundSnapshot = nil
-	b.persistBestEffortLocked()
-	return true
+}
+
+// Keep the receipt and outstanding snapshot retryable if the ACK cannot be
+// committed. Both halves of a bundled ACK share one disk write.
+func (b *usageBuffer) acknowledge(users, traffic string) (bool, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ackUsers := users != "" && users == b.activeUserBatch
+	ackTraffic := traffic != "" && traffic == b.activeOutboundBatch
+	if !ackUsers && !ackTraffic {
+		return false, false, nil
+	}
+	userSnapshot, outboundSnapshot, inboundSnapshot := b.activeUserSnapshot, b.activeOutboundSnapshot, b.activeInboundSnapshot
+	if ackUsers {
+		b.subtractUsers()
+	}
+	if ackTraffic {
+		b.subtractTraffic()
+	}
+	b.dirty = true
+	if err := b.persistLocked(); err != nil {
+		if ackUsers {
+			b.activeUserBatch, b.activeUserSnapshot = users, userSnapshot
+			for key, v := range userSnapshot {
+				b.users[key] = addUsageCounter(b.users[key], v)
+			}
+		}
+		if ackTraffic {
+			b.activeOutboundBatch, b.activeOutboundSnapshot, b.activeInboundSnapshot = traffic, outboundSnapshot, inboundSnapshot
+			for _, v := range outboundSnapshot {
+				b.addOutboundLocked([]xray.OutboundStat{v})
+			}
+			for _, v := range inboundSnapshot {
+				b.addInboundLocked([]xray.InboundStat{v})
+			}
+		}
+		return false, false, err
+	}
+	return ackUsers, ackTraffic, nil
 }
 
 func outboundSnapshotResult(snapshot map[string]xray.OutboundStat) []xray.OutboundStat {

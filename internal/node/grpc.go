@@ -69,7 +69,6 @@ func (s *Server) ServeControl(ctx context.Context) error {
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 	)
-	defer grpcServer.Stop()
 	s.registerGRPC(grpcServer)
 	nodev1.RegisterTransportServiceServer(grpcServer, control)
 	initialDirection := control.state.Active.GetDirection()
@@ -86,6 +85,19 @@ func (s *Server) ServeControl(ctx context.Context) error {
 	control.mu.Lock()
 	control.reconcileJobs()
 	control.mu.Unlock()
+	checkpointDone := make(chan struct{})
+	go func() {
+		defer close(checkpointDone)
+		s.runUsageCheckpoints(ctx)
+	}()
+	defer func() {
+		cancel()
+		grpcServer.Stop()
+		<-checkpointDone
+		if err := s.snapshotRunningUsage(); err != nil {
+			log.Printf("final usage checkpoint: %v", err)
+		}
+	}()
 	if !s.settings.ControlReverseOnly && initialDirection == "master_to_node" {
 		go s.notifyMasterReady()
 	}
@@ -217,8 +229,12 @@ func (api *grpcAPI) StopRuntime(ctx context.Context, req *nodev1.StopRuntimeRequ
 	api.server.runtimeMu.Lock()
 	defer api.server.runtimeMu.Unlock()
 	stopIssues := map[string]string{}
+	message := "runtime stopped"
 	if req.GetCollectUsageBeforeStop() {
-		api.server.snapshotRunningUsage()
+		if err := api.server.snapshotRunningUsage(); err != nil {
+			log.Printf("usage checkpoint before stop: %v", err)
+			message = "runtime stopped with an incomplete usage checkpoint"
+		}
 	}
 	api.server.core.Stop()
 	if err := api.server.applyOpenVPNRuntime(&ovRuntime{Inbounds: []ovRuntimeInbound{}}); err != nil {
@@ -276,7 +292,7 @@ func (api *grpcAPI) StopRuntime(ctx context.Context, req *nodev1.StopRuntimeRequ
 	for protocol, message := range stopIssues {
 		api.server.recordNativeIssue(protocol, message)
 	}
-	return api.server.grpcAction(req.GetOperationId(), true, "runtime stopped"), nil
+	return api.server.grpcAction(req.GetOperationId(), true, message), nil
 }
 
 func (api *grpcAPI) SyncConfig(ctx context.Context, req *nodev1.RuntimeConfigRequest) (*nodev1.RuntimeActionResponse, error) {
@@ -560,23 +576,48 @@ func (api *grpcAPI) ConfigurePsiphon(ctx context.Context, req *nodev1.PsiphonPro
 }
 
 func (api *grpcAPI) CollectUserUsage(ctx context.Context, req *nodev1.CollectUsageRequest) (*nodev1.UserUsageBatch, error) {
-	return api.collectUserUsage(req), nil
+	return api.collectUserUsage(req)
 }
 
-func (api *grpcAPI) collectUserUsage(req *nodev1.CollectUsageRequest) *nodev1.UserUsageBatch {
+func (s *Server) collectBufferedUsers(reset bool) (string, []xray.UserStat, []userTrafficSpeed, error) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	if err := s.prepareUsage(reset); err != nil {
+		return "", nil, nil, err
+	}
+	defer s.usage.discardStage()
 	var stats []xray.UserStat
 	var speeds []userTrafficSpeed
+	var sourceErr error
+	if reset && s.core.Started() {
+		stats, speeds, sourceErr = s.collectXrayUserStats(30*time.Second, true)
+		if sourceErr != nil {
+			// A busy stats service must not suppress the independent online signal.
+			log.Printf("failed to query user traffic stats: %v", sourceErr)
+		}
+	}
+	if reset {
+		stats = append(stats, s.collectVPNUsage()...)
+	}
+	id, pending, err := s.usage.userBatch(stats)
+	if err := s.checkUsageStorage(err); err != nil {
+		return "", nil, nil, err
+	}
+	if reset && sourceErr == nil {
+		s.lastUserHarvest = time.Now()
+	}
+	return id, pending, speeds, nil
+}
+
+func (api *grpcAPI) collectUserUsage(req *nodev1.CollectUsageRequest) (*nodev1.UserUsageBatch, error) {
+	s := api.server
+	batchID, pending, speeds, err := s.collectBufferedUsers(req.GetReset_())
+	if err != nil {
+		return nil, err
+	}
 	var onlineUIDs []string
 	var onlineIPs []xray.OnlineUserIP
-	if api.server.core.Started() {
-		var statsErr error
-		stats, speeds, statsErr = api.server.collectXrayUserStats(30*time.Second, req.GetReset_())
-		if statsErr != nil {
-			// Keep the online signal independent from the expensive traffic
-			// counters. A busy Xray stats service must not make every user look
-			// offline until the next successful collection.
-			log.Printf("failed to query user traffic stats: %v", statsErr)
-		}
+	if s.core.Started() {
 		var scopedUIDs map[string]struct{}
 		if scope := req.GetIpScope(); scope != nil {
 			scopedUIDs = make(map[string]struct{}, len(scope.GetUids()))
@@ -595,37 +636,12 @@ func (api *grpcAPI) collectUserUsage(req *nodev1.CollectUsageRequest) *nodev1.Us
 			log.Printf("failed to query online user IPs: %v", onlineErr)
 		}
 	}
-	if OVStats := api.server.ov.CollectUsage(); len(OVStats) > 0 {
-		stats = append(stats, OVStats...)
+	if s.sshProxy != nil {
+		onlineUIDs = append(onlineUIDs, s.sshProxy.OnlineUIDs()...)
 	}
-	if l2tpStats := api.server.l2tp.CollectUsage(); len(l2tpStats) > 0 {
-		stats = append(stats, l2tpStats...)
+	if s.extraVPN != nil {
+		onlineUIDs = append(onlineUIDs, s.extraVPN.OnlineUIDs()...)
 	}
-	if pptpStats := api.server.pptp.CollectUsage(); len(pptpStats) > 0 {
-		stats = append(stats, pptpStats...)
-	}
-	if wgStats := api.server.wg.CollectUsage(); len(wgStats) > 0 {
-		stats = append(stats, wgStats...)
-	}
-	if ikev2Stats := api.server.remoteAccess.CollectUsage("ikev2"); len(ikev2Stats) > 0 {
-		stats = append(stats, ikev2Stats...)
-	}
-	if anyConnectStats := api.server.remoteAccess.CollectUsage("anyconnect"); len(anyConnectStats) > 0 {
-		stats = append(stats, anyConnectStats...)
-	}
-	if api.server.sshProxy != nil {
-		if sshStats := api.server.sshProxy.CollectUsage(); len(sshStats) > 0 {
-			stats = append(stats, sshStats...)
-		}
-		onlineUIDs = append(onlineUIDs, api.server.sshProxy.OnlineUIDs()...)
-	}
-	if api.server.extraVPN != nil {
-		if extraStats := api.server.extraVPN.CollectUsage(); len(extraStats) > 0 {
-			stats = append(stats, extraStats...)
-		}
-		onlineUIDs = append(onlineUIDs, api.server.extraVPN.OnlineUIDs()...)
-	}
-	batchID, pending := api.server.usage.addUsersAndSnapshot(stats)
 	pending = appendOnlineUserMarkers(pending, onlineUIDs)
 	res := &nodev1.UserUsageBatch{BatchId: batchID, OnlineIps: protoOnlineUserIPs(onlineIPs)}
 	for _, speed := range speeds {
@@ -642,7 +658,7 @@ func (api *grpcAPI) collectUserUsage(req *nodev1.CollectUsageRequest) *nodev1.Us
 			InboundTag: stat.InboundTag,
 		})
 	}
-	return res
+	return res, nil
 }
 
 func (api *grpcAPI) CollectOnlineUsers(context.Context, *nodev1.Empty) (*nodev1.OnlineUsersResponse, error) {
@@ -665,7 +681,10 @@ func (api *grpcAPI) CollectOnlineUsers(context.Context, *nodev1.Empty) (*nodev1.
 }
 
 func (api *grpcAPI) AckUserUsage(ctx context.Context, req *nodev1.AckUsageRequest) (*nodev1.AckUsageResponse, error) {
-	acknowledged := api.server.usage.ackUsers(req.GetBatchId())
+	acknowledged, _, err := api.server.ackUsage(req.GetBatchId(), "")
+	if err != nil {
+		return nil, err
+	}
 	return &nodev1.AckUsageResponse{BatchId: req.GetBatchId(), Acknowledged: acknowledged}, nil
 }
 
@@ -674,32 +693,47 @@ func (api *grpcAPI) CollectOutboundUsage(ctx context.Context, req *nodev1.Collec
 }
 
 func (api *grpcAPI) collectOutboundUsage(req *nodev1.CollectUsageRequest) (*nodev1.OutboundUsageBatch, error) {
+	s := api.server
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	harvest := req.GetReset_() && s.core.Started()
+	if err := s.prepareUsage(harvest); err != nil {
+		return nil, err
+	}
+	defer s.usage.discardStage()
 	var stats []xray.OutboundStat
 	var inboundStats []xray.InboundStat
-	if api.server.core.Started() {
+	if harvest {
 		var err error
 		stats, err = xray.QueryOutboundStats(
 			api.server.settings.XrayAPIHost,
 			api.server.settings.XrayAPIPort,
 			10*time.Second,
-			req.GetReset_(),
+			true,
 		)
 		if err != nil {
 			return nil, status.Error(codes.Unavailable, err.Error())
 		}
-		api.server.usage.add(stats)
-		stats = nil
 		inboundStats, err = xray.QueryInboundStats(
 			api.server.settings.XrayAPIHost,
 			api.server.settings.XrayAPIPort,
 			10*time.Second,
-			req.GetReset_(),
+			true,
 		)
 		if err != nil {
+			if writeErr := s.checkUsageStorage(s.usage.appendUsage(nil, stats, nil)); writeErr != nil {
+				return nil, writeErr
+			}
 			return nil, status.Error(codes.Unavailable, err.Error())
 		}
 	}
-	batchID, pending, pendingInbounds := api.server.usage.addUsageAndSnapshot(stats, inboundStats)
+	batchID, pending, pendingInbounds, err := s.usage.outboundBatch(stats, inboundStats)
+	if err := s.checkUsageStorage(err); err != nil {
+		return nil, err
+	}
+	if req.GetReset_() {
+		s.lastOutboundHarvest = time.Now()
+	}
 	res := &nodev1.OutboundUsageBatch{BatchId: batchID}
 	for _, stat := range pending {
 		res.Stats = append(res.Stats, &nodev1.OutboundUsageSample{
@@ -719,7 +753,10 @@ func (api *grpcAPI) collectOutboundUsage(req *nodev1.CollectUsageRequest) (*node
 }
 
 func (api *grpcAPI) AckOutboundUsage(ctx context.Context, req *nodev1.AckUsageRequest) (*nodev1.AckUsageResponse, error) {
-	acknowledged := api.server.usage.ack(req.GetBatchId())
+	_, acknowledged, err := api.server.ackUsage("", req.GetBatchId())
+	if err != nil {
+		return nil, err
+	}
 	return &nodev1.AckUsageResponse{BatchId: req.GetBatchId(), Acknowledged: acknowledged}, nil
 }
 
@@ -727,7 +764,11 @@ func (api *grpcAPI) CollectAllUsage(ctx context.Context, req *nodev1.CollectAllU
 	collectReq := &nodev1.CollectUsageRequest{CollectorId: req.GetCollectorId(), Reset_: req.GetReset_(), IpScope: req.GetIpScope()}
 	res := &nodev1.CollectAllUsageResponse{}
 	if !req.GetSkipUsers() {
-		res.Users = api.collectUserUsage(collectReq)
+		var err error
+		res.Users, err = api.collectUserUsage(collectReq)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !req.GetSkipOutbound() {
 		outbound, err := api.collectOutboundUsage(collectReq)
@@ -741,14 +782,11 @@ func (api *grpcAPI) CollectAllUsage(ctx context.Context, req *nodev1.CollectAllU
 }
 
 func (api *grpcAPI) AckAllUsage(ctx context.Context, req *nodev1.AckAllUsageRequest) (*nodev1.AckAllUsageResponse, error) {
-	res := &nodev1.AckAllUsageResponse{}
-	if batchID := req.GetUserBatchId(); batchID != "" {
-		res.UsersAcknowledged = api.server.usage.ackUsers(batchID)
+	u, o, err := api.server.ackUsage(req.GetUserBatchId(), req.GetOutboundBatchId())
+	if err != nil {
+		return nil, err
 	}
-	if batchID := req.GetOutboundBatchId(); batchID != "" {
-		res.OutboundAcknowledged = api.server.usage.ack(batchID)
-	}
-	return res, nil
+	return &nodev1.AckAllUsageResponse{UsersAcknowledged: u, OutboundAcknowledged: o}, nil
 }
 
 func (api *grpcAPI) StreamLogs(req *nodev1.StreamLogsRequest, stream nodev1.NodeLogsService_StreamLogsServer) error {
@@ -1207,7 +1245,9 @@ func (s *Server) grpcUpdateRuntime(version string) error {
 	}
 	wasStarted := s.core.Started()
 	if wasStarted {
-		s.snapshotRunningUsage()
+		if err := s.snapshotRunningUsage(); err != nil {
+			return err
+		}
 		s.core.Stop()
 	}
 	restore := func() {
@@ -1273,7 +1313,9 @@ func (s *Server) grpcUpdateGeo(files []downloadFile) error {
 	}
 	s.core.SetAssetsPath(assetsDir)
 	if s.core.Started() {
-		s.snapshotRunningUsage()
+		if err := s.snapshotRunningUsage(); err != nil {
+			return err
+		}
 		if err := s.startCachedConfig(true); err != nil {
 			return status.Error(codes.Unavailable, "Geo assets updated but runtime restart failed: "+err.Error())
 		}
@@ -1327,6 +1369,7 @@ func (s *Server) grpcRuntimeState(message string) *nodev1.RuntimeState {
 			"psiphon_proxy",
 			"ip_scope_lookup",
 			"usage_bundle",
+			"usage_buffered_preview",
 			"grpc_gzip",
 		},
 		AppliedRevision:  s.appliedRevision(),

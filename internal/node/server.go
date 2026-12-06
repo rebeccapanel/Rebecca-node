@@ -73,8 +73,11 @@ type Server struct {
 
 	issueMu sync.Mutex
 
-	userStatsMu sync.Mutex
-	userStatsAt time.Time
+	usageMu                              sync.Mutex
+	lastUserHarvest, lastOutboundHarvest time.Time
+	usageStorageFailed                   bool
+	userStatsMu                          sync.Mutex
+	userStatsAt                          time.Time
 }
 
 const sessionTTL = 30 * time.Minute
@@ -94,8 +97,7 @@ func New(settings appconfig.Settings) (*Server, error) {
 	}
 	usage, err := newPersistentUsageBuffer(filepath.Join(settings.RebeccaDataDir, "usage-spool.json"))
 	if err != nil {
-		log.Printf("failed to load usage spool, starting with an empty usage buffer: %v", err)
-		usage = newUsageBuffer()
+		log.Printf("usage collection paused: %v", err)
 	}
 	server := &Server{
 		settings:     settings,
@@ -113,6 +115,10 @@ func New(settings appconfig.Settings) (*Server, error) {
 		operations:   newOperationDeduper(filepath.Join(settings.RebeccaDataDir, "operation-receipts.json")),
 		sessions:     make(map[string]time.Time),
 	}
+	if err != nil {
+		server.usageStorageFailed = true
+		server.recordNativeIssue("usage-storage", usageStorageMessage)
+	}
 	server.external = newExternalProxyManager(settings.RebeccaDataDir, server.updateChannel)
 	server.extraVPN = newExtraVPNManager(settings.RebeccaDataDir, settings.InstallMode, server.updateChannel)
 	// Auxiliary VPN state is authoritative on the master. Never resurrect stale
@@ -128,66 +134,37 @@ func New(settings appconfig.Settings) (*Server, error) {
 	return server, nil
 }
 
-func (s *Server) snapshotRunningUsage() {
+func (s *Server) collectVPNUsage() []xray.UserStat {
+	var users []xray.UserStat
 	if stats := s.ov.CollectUsage(); len(stats) > 0 {
-		s.usage.addUsers(stats)
+		users = append(users, stats...)
 	}
 	if stats := s.l2tp.CollectUsage(); len(stats) > 0 {
-		s.usage.addUsers(stats)
+		users = append(users, stats...)
 	}
 	if stats := s.pptp.CollectUsage(); len(stats) > 0 {
-		s.usage.addUsers(stats)
+		users = append(users, stats...)
 	}
 	if stats := s.wg.CollectUsage(); len(stats) > 0 {
-		s.usage.addUsers(stats)
+		users = append(users, stats...)
 	}
 	if stats := s.remoteAccess.CollectUsage("ikev2"); len(stats) > 0 {
-		s.usage.addUsers(stats)
+		users = append(users, stats...)
 	}
 	if stats := s.remoteAccess.CollectUsage("anyconnect"); len(stats) > 0 {
-		s.usage.addUsers(stats)
+		users = append(users, stats...)
 	}
 	if s.sshProxy != nil {
 		if stats := s.sshProxy.CollectUsage(); len(stats) > 0 {
-			s.usage.addUsers(stats)
+			users = append(users, stats...)
 		}
 	}
 	if s.extraVPN != nil {
 		if stats := s.extraVPN.CollectUsage(); len(stats) > 0 {
-			s.usage.addUsers(stats)
+			users = append(users, stats...)
 		}
 	}
-	if !s.core.Started() {
-		return
-	}
-	outboundStats, err := xray.QueryOutboundStats(
-		s.settings.XrayAPIHost,
-		s.settings.XrayAPIPort,
-		5*time.Second,
-		true,
-	)
-	if err == nil {
-		s.usage.add(outboundStats)
-	} else {
-		log.Printf("failed to snapshot outbound usage before stopping xray: %v", err)
-	}
-	inboundStats, err := xray.QueryInboundStats(
-		s.settings.XrayAPIHost,
-		s.settings.XrayAPIPort,
-		5*time.Second,
-		true,
-	)
-	if err == nil {
-		s.usage.addInbound(inboundStats)
-	} else {
-		log.Printf("failed to snapshot inbound usage before stopping xray: %v", err)
-	}
-	userStats, _, err := s.collectXrayUserStats(5*time.Second, true)
-	if err == nil {
-		s.usage.addUsers(userStats)
-	} else {
-		log.Printf("failed to snapshot user usage before stopping xray: %v", err)
-	}
+	return users
 }
 
 func (s *Server) scheduleNodeCLI(args ...string) error {
