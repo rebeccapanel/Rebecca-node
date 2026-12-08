@@ -46,7 +46,29 @@ func (s *Server) ListenAndServeGRPC() error {
 
 func (s *Server) ServeControl(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	var grpcServer *grpc.Server
+	var checkpointDone <-chan struct{}
+	defer func() {
+		cancel()
+		if s.cancelXrayWatchdog != nil {
+			s.cancelXrayWatchdog()
+		}
+		if grpcServer != nil {
+			grpcServer.Stop()
+		}
+		if s.xrayWatchdogDone != nil {
+			<-s.xrayWatchdogDone
+		}
+		if checkpointDone != nil {
+			<-checkpointDone
+		}
+		s.runtimeMu.Lock()
+		defer s.runtimeMu.Unlock()
+		if err := s.snapshotRunningUsage(); err != nil {
+			log.Printf("final usage checkpoint: %v", err)
+		}
+		s.core.Stop()
+	}()
 	tlsConfig, err := loadGRPCServerTLS(s.settings)
 	if err != nil {
 		return err
@@ -60,12 +82,13 @@ func (s *Server) ServeControl(ctx context.Context) error {
 		return errors.New("reverse-only mode requires a prepared or active reverse profile")
 	}
 
-	grpcServer := grpc.NewServer(
+	grpcServer = grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsConfig)),
 		grpc.ChainUnaryInterceptor(control.unary, s.sessionUnaryInterceptor, s.operations.unaryServerInterceptor),
 		grpc.ChainStreamInterceptor(control.stream),
 		grpc.MaxRecvMsgSize(64<<20),
 		grpc.MaxSendMsgSize(64<<20),
+		grpc.WaitForHandlers(true),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 	)
@@ -85,18 +108,11 @@ func (s *Server) ServeControl(ctx context.Context) error {
 	control.mu.Lock()
 	control.reconcileJobs()
 	control.mu.Unlock()
-	checkpointDone := make(chan struct{})
+	done := make(chan struct{})
+	checkpointDone = done
 	go func() {
-		defer close(checkpointDone)
+		defer close(done)
 		s.runUsageCheckpoints(ctx)
-	}()
-	defer func() {
-		cancel()
-		grpcServer.Stop()
-		<-checkpointDone
-		if err := s.snapshotRunningUsage(); err != nil {
-			log.Printf("final usage checkpoint: %v", err)
-		}
 	}()
 	if !s.settings.ControlReverseOnly && initialDirection == "master_to_node" {
 		go s.notifyMasterReady()

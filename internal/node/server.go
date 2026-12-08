@@ -69,7 +69,9 @@ type Server struct {
 	// separate lock from mu (which only guards session/connection state) and is
 	// taken only at the public entry points, never in the internal helpers they
 	// call, so the operations do not deadlock on themselves.
-	runtimeMu sync.Mutex
+	runtimeMu          sync.Mutex
+	cancelXrayWatchdog func()
+	xrayWatchdogDone   <-chan struct{}
 
 	issueMu sync.Mutex
 
@@ -126,7 +128,7 @@ func New(settings appconfig.Settings) (*Server, error) {
 	if err := server.wg.Apply(&wgRuntime{Inbounds: []wgRuntimeInbound{}}); err != nil {
 		log.Printf("failed to clear cached WireGuard runtime on startup: %v", err)
 	}
-	server.startXrayWatchdog()
+	server.cancelXrayWatchdog, server.xrayWatchdogDone = server.startXrayWatchdog()
 	if err := server.startCachedConfig(false); err != nil {
 		log.Printf("failed to start cached runtime: %v", err)
 	}

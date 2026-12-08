@@ -37,13 +37,13 @@ func main() {
 		log.Fatalf("failed to prepare TLS certificate: %v", err)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	server, err := node.New(settings)
 	if err != nil {
 		log.Fatalf("failed to initialize node service: %v", err)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if settings.ControlReverseOnly {
 		log.Print("Node gRPC runs through the reverse control tunnel")
 	} else {
