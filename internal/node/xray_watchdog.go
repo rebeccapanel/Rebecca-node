@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"log"
 	"time"
 )
@@ -9,7 +10,9 @@ var xrayRecoveryDelays = []time.Duration{2 * time.Second, 5 * time.Second, 10 * 
 
 const xrayStableAfter = 2 * time.Minute
 
-func (s *Server) startXrayWatchdog() {
+func (s *Server) startXrayWatchdog() (func(), <-chan struct{}) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	exits := make(chan struct{}, 1)
 	s.core.SetUnexpectedExitHandler(func() {
 		select {
@@ -17,22 +20,43 @@ func (s *Server) startXrayWatchdog() {
 		default:
 		}
 	})
-	go s.watchXray(exits, xrayRecoveryDelays)
+	go func() {
+		defer close(done)
+		s.watchXray(ctx, exits, xrayRecoveryDelays)
+	}()
+	return func() {
+		cancel()
+		s.core.SetUnexpectedExitHandler(nil)
+	}, done
 }
 
-func (s *Server) watchXray(exits <-chan struct{}, delays []time.Duration) {
+func (s *Server) watchXray(ctx context.Context, exits <-chan struct{}, delays []time.Duration) {
 	failures := 0
 	var recoveredAt time.Time
-	for range exits {
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-exits:
+			if !ok {
+				return
+			}
+		}
 		log.Print("xray exited unexpectedly; scheduling recovery")
 		if !recoveredAt.IsZero() && time.Since(recoveredAt) > xrayStableAfter {
 			failures = 0
 		}
 		recovered := false
 		for failures < len(delays) {
-			time.Sleep(delays[failures])
+			timer := time.NewTimer(delays[failures])
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			failures++
-			if s.recoverXray() {
+			if s.recoverXray(ctx) {
 				recovered, recoveredAt = true, time.Now()
 				break
 			}
@@ -43,10 +67,10 @@ func (s *Server) watchXray(exits <-chan struct{}, delays []time.Duration) {
 	}
 }
 
-func (s *Server) recoverXray() bool {
+func (s *Server) recoverXray(ctx context.Context) bool {
 	s.runtimeMu.Lock()
 	defer s.runtimeMu.Unlock()
-	if s.core.Started() {
+	if ctx.Err() != nil || s.core.Started() {
 		return true
 	}
 	s.mu.Lock()

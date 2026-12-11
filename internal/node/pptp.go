@@ -1,14 +1,12 @@
 package node
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -108,24 +106,8 @@ func (m *pptpManager) CollectUsage() []xray.UserStat {
 		inboundTag = runtimeConfig.Inbounds[0].Tag
 	}
 	stats := map[string]int64{}
-	path := filepath.Join(m.baseDir, "usage.tsv")
-	file, err := os.Open(path)
-	if err == nil {
-		defer file.Close()
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			parts := strings.Split(scanner.Text(), "\t")
-			if len(parts) < 2 {
-				continue
-			}
-			uid := strings.TrimSpace(parts[0])
-			value, _ := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-			if uid == "" || value <= 0 {
-				continue
-			}
-			stats[uid] += value
-		}
-		_ = os.WriteFile(path, nil, 0o600)
+	for key, value := range drainVPNDisconnects(m.baseDir, false) {
+		stats[key.UID] = value
 	}
 	collectPPPLiveUsage(m.baseDir, "pptp", stats)
 	out := make([]xray.UserStat, 0, len(stats))
