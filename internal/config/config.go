@@ -13,10 +13,12 @@ import (
 const NodeVersionFallback = "1.9.0"
 
 type Settings struct {
-	AppName     string
-	InstallMode string
-	ServiceHost string
-	ServicePort int
+	AppName            string
+	InstallMode        string
+	ServiceHost        string
+	ServicePort        int
+	ControlBootstrap   string
+	ControlReverseOnly bool
 
 	XrayAPIHost        string
 	XrayAPIPort        int
@@ -78,7 +80,9 @@ func Load() Settings {
 		InstallMode:        getInstallMode(),
 		ServiceHost:        serviceHost,
 		ServicePort:        servicePort,
-		XrayAPIHost:        getString("XRAY_API_HOST", "0.0.0.0"),
+		ControlBootstrap:   strings.TrimSpace(getString("REBECCA_CONTROL_BOOTSTRAP", "")),
+		ControlReverseOnly: getBool("REBECCA_CONTROL_REVERSE_ONLY", false),
+		XrayAPIHost:        getString("XRAY_API_HOST", "127.0.0.1"),
 		XrayAPIPort:        xrayAPIPort,
 		RebeccaDataDir:     dataDir,
 		XrayExecutablePath: resolveXrayExecutablePath(dataDir),

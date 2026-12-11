@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
@@ -174,36 +173,9 @@ func (m *ovManager) CollectUsage() []xray.UserStat {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	totals := map[userUsageKey]int64{}
-	path := filepath.Join(m.baseDir, "usage.tsv")
-	file, err := os.Open(path)
-	if err == nil {
-		defer file.Close()
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			parts := strings.Split(scanner.Text(), "\t")
-			if len(parts) < 2 {
-				continue
-			}
-			uid := strings.TrimSpace(parts[0])
-			value, _ := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-			if uid == "" || value <= 0 {
-				continue
-			}
-			inboundTag := ""
-			if len(parts) >= 3 {
-				encodedTag := strings.TrimSpace(parts[2])
-				if strings.HasPrefix(encodedTag, "rb1_") {
-					if decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(encodedTag, "rb1_")); err == nil {
-						inboundTag = string(decoded)
-					}
-				} else {
-					inboundTag = encodedTag
-				}
-			}
-			addUserUsage(totals, uid, inboundTag, value)
-		}
-		_ = os.WriteFile(path, nil, 0o600)
+	totals := drainVPNDisconnects(m.baseDir, true)
+	if totals == nil {
+		totals = make(map[userUsageKey]int64)
 	}
 	m.collectLiveUsageLocked(totals)
 	return userUsageStats(totals)
