@@ -360,6 +360,7 @@ func anyConnectConfig(inbound remoteAccessRuntimeInbound, dir, name string) stri
 	line(&b, "pid-file = "+filepath.Join(dir, "ocserv.pid"))
 	line(&b, "config-per-user = "+filepath.Join(dir, "users.d"))
 	line(&b, "connect-script = "+filepath.Join(dir, "connect.sh"))
+	line(&b, "disconnect-script = "+filepath.Join(dir, "disconnect.sh"))
 	line(&b, "device = "+anyConnectDevicePrefix(inbound.Port))
 	line(&b, "ipv4-network = "+firstString(s["ipv4_pool_cidr"], "10.71.0.0/16"))
 	for _, dns := range stringList(s["dns_servers"]) {
@@ -460,6 +461,7 @@ func anyConnectConfig(inbound remoteAccessRuntimeInbound, dir, name string) stri
 	line(&b, "isolate-workers = "+yesNo(anyConnectWorkerIsolationSafe(commandOutput("ocserv", "--version"))))
 	line(&b, "predictable-ips = true")
 	line(&b, "use-occtl = true")
+	line(&b, "occtl-socket-file = "+anyConnectOcctlSocket(dir))
 	return b.String()
 }
 
@@ -487,6 +489,9 @@ func writeAnyConnectPAM(dir, name string) error {
 		return err
 	}
 	if err := writeFileIfChanged(filepath.Join(dir, "connect.sh"), []byte(anyConnectConnectScript(usersPath)), 0o700); err != nil {
+		return err
+	}
+	if err := writeFileIfChanged(filepath.Join(dir, "disconnect.sh"), []byte(anyConnectDisconnectScript(usersPath, filepath.Join(dir, "usage.tsv"), filepath.Join(dir, "accounting.tsv"))), 0o700); err != nil {
 		return err
 	}
 	if err := os.WriteFile("/etc/pam.d/ocserv", []byte("auth required pam_exec.so expose_authtok quiet "+script+"\naccount required pam_permit.so\n"), 0o600); err != nil {
@@ -531,6 +536,33 @@ awk -F '\t' -v u="$USERNAME" -v now="$now" '
   END { exit found ? 0 : 1 }
 ' %q
 `, usersPath)
+}
+
+func anyConnectDisconnectScript(usersPath string, usagePath string, accountingPath string) string {
+	return fmt.Sprintf(`#!/bin/sh
+USERS=%q
+USAGE=%q
+ACCOUNTING=%q
+[ -n "$ID" ] && [ -n "$USERNAME" ] || exit 0
+uid=$(awk -F '\t' -v u="$USERNAME" '$2 == u { print $1; exit }' "$USERS")
+[ -n "$uid" ] || exit 0
+total=$(( ${STATS_BYTES_IN:-0} + ${STATS_BYTES_OUT:-0} ))
+touch "$ACCOUNTING"
+(
+  flock -x 9 || exit 0
+  previous=$(awk -F '\t' -v sid="$ID" '$1 == sid { print $3; found=1; exit } END { if (!found) print 0 }' "$ACCOUNTING")
+  case "$previous" in ''|*[!0-9]*) previous=0 ;; esac
+  delta=$((total - previous))
+  if [ "$delta" -gt 0 ]; then
+    printf '%%s\t%%s\n' "$uid" "$delta" >> "$USAGE"
+  fi
+  tmp="${ACCOUNTING}.$$"
+  awk -F '\t' -v sid="$ID" '$1 != sid { print }' "$ACCOUNTING" > "$tmp"
+  mv "$tmp" "$ACCOUNTING"
+  chmod 600 "$ACCOUNTING"
+) 9>"${ACCOUNTING}.lock"
+exit 0
+`, usersPath, usagePath, accountingPath)
 }
 
 func writeAnyConnectUserConfigs(dir string, users []remoteAccessRuntimeUser) error {
@@ -804,7 +836,7 @@ func terminateInvalidAnyConnectUsers(dir string, users []remoteAccessRuntimeUser
 			allowed[user.Username] = struct{}{}
 		}
 	}
-	output, err := exec.Command("occtl", "--json", "--socket-file", filepath.Join(dir, "ocserv.sock"), "show", "users").Output()
+	output, err := exec.Command("occtl", "--json", "--socket-file", anyConnectOcctlSocket(dir), "show", "users").Output()
 	if err != nil {
 		return nil
 	}
@@ -820,13 +852,13 @@ func terminateInvalidAnyConnectUsers(dir string, users []remoteAccessRuntimeUser
 		if _, ok := allowed[username]; ok {
 			continue
 		}
-		_ = exec.Command("occtl", "--socket-file", filepath.Join(dir, "ocserv.sock"), "terminate", "user", username).Run()
+		_ = exec.Command("occtl", "--socket-file", anyConnectOcctlSocket(dir), "terminate", "user", username).Run()
 	}
 	return nil
 }
 
 func disconnectAnyConnectSession(dir string, session map[string]any) {
-	socketArgs := []string{"--socket-file", filepath.Join(dir, "ocserv.sock")}
+	socketArgs := []string{"--socket-file", anyConnectOcctlSocket(dir)}
 	if id := firstString(session["ID"]); id != "" {
 		if exec.Command("occtl", append(socketArgs, "disconnect", "id", id)...).Run() == nil {
 			return
@@ -926,22 +958,55 @@ type ikev2Session struct {
 	Bytes                              int64
 }
 
-var ikev2SARx = regexp.MustCompile(`(?s)(?:^|[\s{])[^\s{}]+\s+\{uniqueid=([0-9]+).*?remote-id=([^\s}]+).*?remote-host=([^\s}]+).*?bytes-in=([0-9]+).*?bytes-out=([0-9]+).*?remote-ts=\[([0-9a-fA-F:.]+)/[0-9]+\]`)
+var (
+	ikev2SAStartRx   = regexp.MustCompile(`(?:^|[\s{])[^\s{}]+\s+\{uniqueid=([0-9]+)\s+version=`)
+	ikev2RemoteIDRx  = regexp.MustCompile(`remote-id=([^\s}]+)`)
+	ikev2RemoteIPRx  = regexp.MustCompile(`remote-host=([^\s}]+)`)
+	ikev2BytesInRx   = regexp.MustCompile(`bytes-in=([0-9]+)`)
+	ikev2BytesOutRx  = regexp.MustCompile(`bytes-out=([0-9]+)`)
+	ikev2RemoteTSRx  = regexp.MustCompile(`remote-ts=\[([0-9a-fA-F:.]+)/[0-9]+\]`)
+	ikev2RemoteVIPRx = regexp.MustCompile(`remote-vips=\[([0-9a-fA-F:.]+)`)
+)
 
 func parseIKEv2SAs(raw string) []ikev2Session {
-	matches := ikev2SARx.FindAllStringSubmatch(raw, -1)
-	result := make([]ikev2Session, 0, len(matches))
-	for _, match := range matches {
-		rx, _ := strconv.ParseInt(match[4], 10, 64)
-		tx, _ := strconv.ParseInt(match[5], 10, 64)
-		result = append(result, ikev2Session{ID: match[1], Username: strings.Trim(match[2], "'\""), ClientIP: match[3], AssignedIP: match[6], Bytes: rx + tx})
+	starts := ikev2SAStartRx.FindAllStringSubmatchIndex(raw, -1)
+	result := make([]ikev2Session, 0, len(starts))
+	for i, loc := range starts {
+		end := len(raw)
+		if i+1 < len(starts) {
+			end = starts[i+1][0]
+		}
+		chunk := raw[loc[0]:end]
+		session := ikev2Session{ID: raw[loc[2]:loc[3]]}
+		if match := ikev2RemoteIDRx.FindStringSubmatch(chunk); match != nil {
+			session.Username = strings.Trim(match[1], "'\"")
+		}
+		if match := ikev2RemoteIPRx.FindStringSubmatch(chunk); match != nil {
+			session.ClientIP = match[1]
+		}
+		if match := ikev2RemoteTSRx.FindStringSubmatch(chunk); match != nil {
+			session.AssignedIP = match[1]
+		} else if match := ikev2RemoteVIPRx.FindStringSubmatch(chunk); match != nil {
+			session.AssignedIP = match[1]
+		}
+		for _, match := range ikev2BytesInRx.FindAllStringSubmatch(chunk, -1) {
+			value, _ := strconv.ParseInt(match[1], 10, 64)
+			session.Bytes += value
+		}
+		for _, match := range ikev2BytesOutRx.FindAllStringSubmatch(chunk, -1) {
+			value, _ := strconv.ParseInt(match[1], 10, 64)
+			session.Bytes += value
+		}
+		if session.Username != "" {
+			result = append(result, session)
+		}
 	}
 	return result
 }
 
 func (m *remoteAccessManager) collectIKEv2Live(dir string, stats map[string]int64) {
 	users := readRemoteAccessUsers(filepath.Join(dir, "users.tsv"))
-	if len(users) == 0 || !commandExists("swanctl") {
+	if users == nil || !commandExists("swanctl") {
 		return
 	}
 	output, err := exec.Command("swanctl", "--list-sas", "--ike", "rebecca-ikev2", "--raw", "--noblock").Output()
@@ -1074,10 +1139,10 @@ func remoteAccessUserAvailable(status string, used, limit, expire, now int64) bo
 
 func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string]int64) {
 	users := readRemoteAccessUsers(filepath.Join(dir, "users.tsv"))
-	if len(users) == 0 {
+	if users == nil {
 		return
 	}
-	output, err := exec.Command("occtl", "--json", "--socket-file", filepath.Join(dir, "ocserv.sock"), "show", "users").Output()
+	output, err := exec.Command("occtl", "--json", "--socket-file", anyConnectOcctlSocket(dir), "show", "users").Output()
 	if err != nil {
 		return
 	}
@@ -1105,9 +1170,12 @@ func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string
 		username := firstString(session["Username"], session["username"])
 		user, ok := users[username]
 		if !ok {
+			if username != "" {
+				disconnectAnyConnectSession(dir, session)
+			}
 			continue
 		}
-		sessionID := firstString(session["Full session"], session["Session"], session["ID"])
+		sessionID := firstString(session["ID"], session["Full session"], session["Session"])
 		if sessionID == "" {
 			continue
 		}
@@ -1140,7 +1208,7 @@ func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string
 			}
 		}
 		if user.Limit > 0 && record.Base+record.Total >= user.Limit {
-			_ = exec.Command("occtl", "--socket-file", filepath.Join(dir, "ocserv.sock"), "terminate", "user", username).Run()
+			_ = exec.Command("occtl", "--socket-file", anyConnectOcctlSocket(dir), "terminate", "user", username).Run()
 		}
 	}
 	for sessionID, record := range records {
@@ -1223,4 +1291,8 @@ func allowCharonAppArmor(dir string) {
 	if parser, err := exec.LookPath("apparmor_parser"); err == nil {
 		_ = exec.Command(parser, "-r", profile).Run()
 	}
+}
+
+func anyConnectOcctlSocket(dir string) string {
+	return filepath.Join(dir, "occtl.sock")
 }

@@ -173,3 +173,17 @@ func TestIKEv2UsesPlainPoolWhenSQLPluginsAreMissing(t *testing.T) {
 		t.Fatalf("a plain pool is required without the SQL plugins:\n%s", config)
 	}
 }
+
+func TestParseIKEv2SAsRealSwanctlOrder(t *testing.T) {
+	raw := "list-sa event {rebecca-ikev2 {uniqueid=27 version=2 state=ESTABLISHED local-host=2.28.36.167 local-port=4500 local-id=2.28.36.167 remote-host=203.0.113.9 remote-port=4500 remote-id=user1 remote-vips=[10.70.0.1] child-sas {rebecca-ikev2-16 {name=rebecca-ikev2 uniqueid=16 reqid=1 state=INSTALLED bytes-in=1000 packets-in=4 bytes-out=2000 packets-out=3 local-ts=[0.0.0.0/0] remote-ts=[10.70.0.2/32]}}}}\nlist-sa event {rebecca-ikev2 {uniqueid=28 version=2 state=ESTABLISHED remote-host=203.0.113.10 remote-id=user2 child-sas {a {bytes-in=1 bytes-out=2 remote-ts=[10.70.0.3/32]} b {bytes-in=3 bytes-out=4 remote-ts=[10.70.0.3/32]}}}}"
+	sessions := parseIKEv2SAs(raw)
+	if len(sessions) != 2 {
+		t.Fatalf("unexpected sessions: %#v", sessions)
+	}
+	if sessions[0].ID != "27" || sessions[0].Username != "user1" || sessions[0].ClientIP != "203.0.113.9" || sessions[0].AssignedIP != "10.70.0.2" || sessions[0].Bytes != 3000 {
+		t.Fatalf("unexpected first session: %#v", sessions[0])
+	}
+	if sessions[1].Username != "user2" || sessions[1].Bytes != 10 {
+		t.Fatalf("unexpected second session: %#v", sessions[1])
+	}
+}
