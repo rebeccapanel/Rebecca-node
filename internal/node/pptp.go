@@ -207,7 +207,7 @@ remoteip %s
 	if err := os.MkdirAll("/etc/ppp/ip-up.d", 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile("/etc/ppp/ip-up.d/rebecca-pptp-sessions", []byte(strings.ReplaceAll(l2tpIPUpScript(filepath.Join(m.baseDir, "users.tsv"), filepath.Join(m.baseDir, "usage.tsv"), filepath.Join(m.baseDir, "sessions.tsv"), vpnSessionCallbackPath(m.baseDir), vpnSessionsPath(m.baseDir), inbound.Tag), "l2tp", "pptp")), 0o700); err != nil {
+	if err := os.WriteFile("/etc/ppp/ip-up.d/rebecca-pptp-sessions", []byte(pptpifyPPPScript(l2tpIPUpScript(filepath.Join(m.baseDir, "users.tsv"), filepath.Join(m.baseDir, "usage.tsv"), filepath.Join(m.baseDir, "sessions.tsv"), vpnSessionCallbackPath(m.baseDir), vpnSessionsPath(m.baseDir), inbound.Tag))), 0o700); err != nil {
 		return fmt.Errorf("write /etc/ppp/ip-up.d/rebecca-pptp-sessions: %w", err)
 	}
 	if err := os.MkdirAll("/etc/ppp/ip-down.d", 0o755); err != nil {
@@ -339,7 +339,12 @@ func (m *pptpManager) disconnectStaleSessions(users []vpnRuntimeUser) {
 }
 
 func pptpIPDownScript(usersPath string, usagePath string, accountingPath string, sessionsPath string) string {
-	return strings.ReplaceAll(l2tpIPDownScript(usersPath, usagePath, accountingPath, sessionsPath, vpnSessionCallbackPath(filepath.Dir(usersPath)), vpnSessionsPath(filepath.Dir(usersPath)), "pptp"), "l2tp", "pptp")
+	return pptpifyPPPScript(l2tpIPDownScript(usersPath, usagePath, accountingPath, sessionsPath, vpnSessionCallbackPath(filepath.Dir(usersPath)), vpnSessionsPath(filepath.Dir(usersPath)), "pptp"))
+}
+
+func pptpifyPPPScript(script string) string {
+	script = strings.ReplaceAll(script, `"$rb_is_pptp" = "0"`, `"$rb_is_pptp" = "1"`)
+	return strings.ReplaceAll(script, "l2tp", "pptp")
 }
 
 func ensurePPTPPrerequisites() error {
