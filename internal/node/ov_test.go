@@ -289,3 +289,15 @@ func TestOVLiveUsageAndDisconnectCountEachByteOnce(t *testing.T) {
 		t.Fatalf("counted %d bytes, want 750 (450 received + 300 sent, each counted once)", counted)
 	}
 }
+
+func TestReadOVStatusUsernamesListsConnectedClients(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status.log")
+	body := "TITLE,OpenVPN\nCLIENT_LIST,alice,1.2.3.4:1,10.0.0.2,,100,200,x,1,y,0,AES\nCLIENT_LIST,UNDEF,1.2.3.5:1,,,0,0,x,2,y,0,AES\nCLIENT_LIST,alice,1.2.3.6:1,10.0.0.3,,1,2,x,3,y,0,AES\nCLIENT_LIST,bob,1.2.3.7:1,10.0.0.4,,1,2,x,4,y,0,AES\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	names := readOVStatusUsernames(path)
+	if len(names) != 2 || names[0] != "alice" || names[1] != "bob" {
+		t.Fatalf("unexpected names %v", names)
+	}
+}

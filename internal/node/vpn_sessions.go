@@ -105,9 +105,16 @@ vpn_admit() {
   (
     flock -x 9 || exit 50
     tmp="${VPN_SESSIONS}.$$"
-    awk -F '\t' -v uid="$uid" -v proto="$proto" -v tag="$tag" -v sid="$session" -v ip="$ip" '
+    stale=" "
+    for old_sid in $(awk -F '\t' '$2 == "l2tp" || $2 == "pptp" { print $4 }' "$VPN_SESSIONS"); do
+      old_pid=$(printf '%%s' "$old_sid" | cut -d: -f2)
+      case "$old_pid" in ''|*[!0-9]*) continue ;; esac
+      kill -0 "$old_pid" 2>/dev/null || stale="${stale}${old_sid} "
+    done
+    awk -F '\t' -v uid="$uid" -v proto="$proto" -v tag="$tag" -v sid="$session" -v ip="$ip" -v stale="$stale" '
       {
         ov_reconnect = proto == "ov" && ip != "" && $1 == uid && $2 == proto && $3 == tag && $5 == ip
+        if (index(stale, " " $4 " ") > 0) next
         if ($4 != sid && !ov_reconnect && ($5 != "" || $6 != "")) print
       }
     ' "$VPN_SESSIONS" > "$tmp"

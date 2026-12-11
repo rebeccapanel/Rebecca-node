@@ -385,6 +385,13 @@ func (m *ovManager) collectLiveUsageLocked(stats map[userUsageKey]int64) {
 				dir := filepath.Join(m.baseDir, entry.Name())
 				inboundTag := tagByDir[entry.Name()]
 				users := readOVUsers(filepath.Join(dir, "users.tsv"))
+				if users != nil {
+					for _, name := range readOVStatusUsernames(filepath.Join(dir, "status.log")) {
+						if _, allowed := users[name]; !allowed {
+							killOVClient(dir, name)
+						}
+					}
+				}
 				for _, session := range readOVStatus(filepath.Join(dir, "status.log"), users) {
 					listed[session.SessionID] = struct{}{}
 					record := records[session.SessionID]
@@ -441,6 +448,37 @@ func readOVUsers(path string) map[string]ovUserSnapshot {
 		}
 	}
 	return users
+}
+
+func readOVStatusUsernames(path string) []string {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	reader := csv.NewReader(file)
+	reader.FieldsPerRecord = -1
+	seen := map[string]struct{}{}
+	var names []string
+	for {
+		record, err := reader.Read()
+		if err != nil {
+			break
+		}
+		if len(record) < 2 || record[0] != "CLIENT_LIST" {
+			continue
+		}
+		name := strings.TrimSpace(record[1])
+		if name == "" || name == "UNDEF" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
 }
 
 func readOVStatus(path string, users map[string]ovUserSnapshot) []ovLiveSession {
