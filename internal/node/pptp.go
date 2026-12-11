@@ -216,6 +216,9 @@ remoteip %s
 	if err := updateManagedBlock("/etc/pptpd.conf", "# BEGIN REBECCA PPTP", "# END REBECCA PPTP", pptpdConf); err != nil {
 		return fmt.Errorf("update /etc/pptpd.conf: %w", err)
 	}
+	if err := disablePPTPDLogwtmp("/etc/pptpd.conf"); err != nil {
+		return fmt.Errorf("update /etc/pptpd.conf: %w", err)
+	}
 	if err := updateManagedBlock("/etc/ppp/chap-secrets", "# BEGIN REBECCA PPTP USERS", "# END REBECCA PPTP USERS", pptpChapSecrets(inbound.Users)); err != nil {
 		return err
 	}
@@ -435,9 +438,12 @@ curl -fsSL -o bcrelay.deb https://deb.debian.org/debian/pool/main/p/pptpd/bcrela
 curl -fsSL -o pptpd.deb https://deb.debian.org/debian/pool/main/p/pptpd/pptpd_1.5.0-1+b2_amd64.deb
 echo "c33700203fcd2adc0e153fcfb2d2a14ae0a74ac141fb4dd44691b821abe893c2  bcrelay.deb" | sha256sum -c -
 echo "a270fe57f4212b414f0c02e365cd568ac27701c0e9dea5f6294af432d474d601  pptpd.deb" | sha256sum -c -
+dpkg-deb -R pptpd.deb pptpd-root
+sed -i -E 's/ppp \(>= [^)]*\)/ppp/' pptpd-root/DEBIAN/control
+dpkg-deb -b pptpd-root pptpd-relaxed.deb
 dpkg --force-confdef --force-confold -i bcrelay.deb || dpkg --force-confdef --force-confold --force-depends -i bcrelay.deb
-dpkg --force-confdef --force-confold -i pptpd.deb || dpkg --force-confdef --force-confold --force-depends -i pptpd.deb
-dpkg --force-confdef --force-confold --force-depends --configure bcrelay pptpd
+dpkg --force-confdef --force-confold -i pptpd-relaxed.deb || dpkg --force-confdef --force-confold --force-depends -i pptpd-relaxed.deb
+dpkg --force-confdef --force-confold --force-depends --configure bcrelay pptpd || true
 `
 	return runInstallCommand(nil, "sh", "-c", script)
 }
@@ -451,7 +457,7 @@ func loadPPTPKernelModules() error {
 			return fmt.Errorf("load kernel module %s: %v: %s", module, err, strings.TrimSpace(string(output)))
 		}
 	}
-	for _, module := range []string{"nf_conntrack_pptp", "ip_gre", "nf_tproxy_ipv4"} {
+	for _, module := range []string{"pptp", "nf_conntrack_pptp", "ip_gre", "nf_tproxy_ipv4"} {
 		_ = exec.Command("modprobe", module).Run()
 	}
 	return nil
@@ -485,4 +491,23 @@ func pptpSystemConfigSnapshot() string {
 
 func pptpServiceRunning() bool {
 	return exec.Command("pgrep", "-x", "pptpd").Run() == nil
+}
+
+func disablePPTPDLogwtmp(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(raw), "\n")
+	changed := false
+	for i, text := range lines {
+		if strings.TrimSpace(text) == "logwtmp" {
+			lines[i] = "#logwtmp"
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
 }

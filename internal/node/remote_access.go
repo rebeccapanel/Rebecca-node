@@ -111,6 +111,7 @@ func (m *remoteAccessManager) applyIKEv2(inbound remoteAccessRuntimeInbound, cal
 	if err := writeRemoteAccessFiles(dir, inbound, callback); err != nil {
 		return err
 	}
+	allowCharonAppArmor(dir)
 	poolConfigChanged, err := configureIKEv2Pool(dir, inbound.Users)
 	if err != nil {
 		return err
@@ -290,14 +291,18 @@ func ikev2IPSecConfig(inbound remoteAccessRuntimeInbound, certPath, caPath strin
 	if rightAuth2 != "" {
 		line(&b, "  rightauth2="+rightAuth2)
 	}
-	line(&b, "  rightsourceip=%rebecca-ikev2")
+	if ikev2SQLPoolSupported() {
+		line(&b, "  rightsourceip=%rebecca-ikev2")
+	} else {
+		line(&b, "  rightsourceip="+firstString(s["ipv4_pool_cidr"], "10.70.0.0/16"))
+	}
 	if dns := stringList(s["dns_servers"]); len(dns) > 0 {
 		line(&b, "  rightdns="+strings.Join(dns, ","))
 	}
 	line(&b, "  eap_identity=%identity")
 	line(&b, "  fragmentation="+firstString(s["fragmentation"], "yes"))
-	line(&b, fmt.Sprintf("  mobike=%s", yesNo(boolValue(s["mobike"], true))))
-	line(&b, fmt.Sprintf("  reauth=%s", yesNo(boolValue(s["reauth"], false))))
+	line(&b, fmt.Sprintf("  mobike=%s", ipsecYesNo(boolValue(s["mobike"], true))))
+	line(&b, fmt.Sprintf("  reauth=%s", ipsecYesNo(boolValue(s["reauth"], false))))
 	line(&b, "  dpdaction=clear")
 	line(&b, fmt.Sprintf("  dpddelay=%ds", boundedInt(s["dpd_delay"], 30, 0, 86400)))
 	line(&b, fmt.Sprintf("  ikelifetime=%ds", boundedInt(s["ike_lifetime"], 10800, 60, 2592000)))
@@ -613,7 +618,7 @@ func ensureIKEv2Prerequisites() error {
 	if runtime.GOOS != "linux" {
 		return nil
 	}
-	if strings.Contains(strings.ToLower(commandOutput("ipsec", "--version")), "strongswan") && commandExists("swanctl") && commandExists("sqlite3") {
+	if strings.Contains(strings.ToLower(commandOutput("ipsec", "--version")), "strongswan") && commandExists("swanctl") && commandExists("sqlite3") && ikev2MSCHAPv2PluginInstalled() {
 		return nil
 	}
 	if os.Geteuid() != 0 || !commandExists("apt-get") {
@@ -623,10 +628,33 @@ func ensureIKEv2Prerequisites() error {
 	if err := runInstallCommand([]string{"DEBIAN_FRONTEND=noninteractive"}, "apt-get", "update"); err != nil {
 		return err
 	}
-	return runInstallCommand([]string{"DEBIAN_FRONTEND=noninteractive"}, "apt-get", "install", "-y", "--no-install-recommends", "strongswan", "strongswan-starter", "strongswan-swanctl", "libcharon-extra-plugins", "libstrongswan-extra-plugins", "sqlite3", "nftables", "iptables")
+	return runInstallCommand([]string{"DEBIAN_FRONTEND=noninteractive"}, "apt-get", "install", "-y", "--no-install-recommends", "strongswan", "strongswan-starter", "strongswan-swanctl", "libcharon-extra-plugins", "libcharon-extauth-plugins", "libstrongswan-extra-plugins", "libstrongswan-standard-plugins", "sqlite3", "nftables", "iptables")
+}
+
+func ikev2MSCHAPv2PluginInstalled() bool {
+	matches, _ := filepath.Glob("/usr/lib/ipsec/plugins/libstrongswan-eap-mschapv2.so")
+	if len(matches) > 0 {
+		return true
+	}
+	matches, _ = filepath.Glob("/usr/lib/*/ipsec/plugins/libstrongswan-eap-mschapv2.so")
+	return len(matches) > 0
+}
+
+func ikev2SQLPoolSupported() bool {
+	for _, plugin := range []string{"libstrongswan-sqlite.so", "libstrongswan-attr-sql.so"} {
+		direct, _ := filepath.Glob("/usr/lib/ipsec/plugins/" + plugin)
+		arch, _ := filepath.Glob("/usr/lib/*/ipsec/plugins/" + plugin)
+		if len(direct)+len(arch) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func configureIKEv2Pool(dir string, users []remoteAccessRuntimeUser) (bool, error) {
+	if !ikev2SQLPoolSupported() {
+		return false, nil
+	}
 	database := filepath.Join(dir, "leases.db")
 	config := fmt.Sprintf("charon {\n  plugins {\n    attr-sql {\n      database = sqlite://%s\n      lease_history = yes\n    }\n  }\n}\npool {\n  database = sqlite://%s\n  load = sqlite\n}\n", database, database)
 	before, _ := os.ReadFile("/etc/strongswan.conf")
@@ -645,14 +673,15 @@ func configureIKEv2Pool(dir string, users []remoteAccessRuntimeUser) (bool, erro
 				break
 			}
 		}
-		if schema == "" || strings.HasSuffix(schema, ".gz") {
-			return false, fmt.Errorf("strongSwan SQLite pool schema was not installed")
+		raw := []byte(ikev2PoolSchema)
+		if schema != "" && !strings.HasSuffix(schema, ".gz") {
+			packaged, readErr := os.ReadFile(schema)
+			if readErr != nil {
+				return false, readErr
+			}
+			raw = packaged
 		}
 		cmd := exec.Command("sqlite3", database)
-		raw, readErr := os.ReadFile(schema)
-		if readErr != nil {
-			return false, readErr
-		}
 		cmd.Stdin = strings.NewReader(string(raw))
 		if output, runErr := cmd.CombinedOutput(); runErr != nil {
 			return false, fmt.Errorf("initialize IKEv2 address pool: %v: %s", runErr, strings.TrimSpace(string(output)))
@@ -670,15 +699,26 @@ func configureIKEv2Pool(dir string, users []remoteAccessRuntimeUser) (bool, erro
 	if !databaseCreated && string(old) == leases.String() {
 		return configChanged, nil
 	}
-	if err := writeFileIfChanged(addresses, []byte(leases.String()), 0o600); err != nil {
+	pending := addresses + ".pending"
+	if err := os.WriteFile(pending, []byte(leases.String()), 0o600); err != nil {
 		return false, err
 	}
-	args := []string{"pool", "--replace", "rebecca-ikev2", "--addresses", addresses, "--timeout", "0"}
+	args := []string{"pool", "--replace", "rebecca-ikev2", "--addresses", pending, "--timeout", "0"}
 	if output, err := exec.Command("ipsec", args...).CombinedOutput(); err != nil {
-		args[1] = "--add"
-		if retry, retryErr := exec.Command("ipsec", args...).CombinedOutput(); retryErr != nil {
-			return false, fmt.Errorf("configure IKEv2 address pool: %v: %s; add: %v: %s", err, strings.TrimSpace(string(output)), retryErr, strings.TrimSpace(string(retry)))
+		if strings.Contains(string(output), "unknown command") {
+			if sqlErr := writeIKEv2PoolSQL(database, leases.String()); sqlErr != nil {
+				return false, fmt.Errorf("configure IKEv2 address pool: %w", sqlErr)
+			}
+		} else {
+			args[1] = "--add"
+			if retry, retryErr := exec.Command("ipsec", args...).CombinedOutput(); retryErr != nil {
+				return false, fmt.Errorf("configure IKEv2 address pool: %v: %s; add: %v: %s", err, strings.TrimSpace(string(output)), retryErr, strings.TrimSpace(string(retry)))
+			}
 		}
+	}
+	_ = os.Remove(pending)
+	if err := writeFileIfChanged(addresses, []byte(leases.String()), 0o600); err != nil {
+		return false, err
 	}
 	return configChanged, nil
 }
@@ -1160,4 +1200,27 @@ func parseHumanBytes(value string) int64 {
 		}
 	}
 	return int64(number * multiplier)
+}
+
+func ipsecYesNo(value bool) string {
+	if value {
+		return "yes"
+	}
+	return "no"
+}
+
+func allowCharonAppArmor(dir string) {
+	const profile = "/etc/apparmor.d/usr.lib.ipsec.charon"
+	if _, err := os.Stat(profile); err != nil {
+		return
+	}
+	if err := os.MkdirAll("/etc/apparmor.d/local", 0o755); err != nil {
+		return
+	}
+	if err := updateManagedBlock("/etc/apparmor.d/local/usr.lib.ipsec.charon", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", dir+"/** rwk,\n"); err != nil {
+		return
+	}
+	if parser, err := exec.LookPath("apparmor_parser"); err == nil {
+		_ = exec.Command(parser, "-r", profile).Run()
+	}
 }

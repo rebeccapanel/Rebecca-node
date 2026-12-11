@@ -78,27 +78,36 @@ func vpnRemoveDirectNAT(tag string) error {
 func vpnDirectNATRules(tag string, iface string, pool string, egress string) []vpnIPTRule {
 	comment := []string{"-m", "comment", "--comment", vpnNATComment(tag)}
 	rules := []vpnIPTRule{}
+	in, out := []string{"-i", iface}, []string{"-o", iface}
+	fromPool, toPool := []string{"-s", pool}, []string{"-d", pool}
+	if iface == "" {
+		in, out = nil, nil
+		fromPool, toPool = []string{"-s", pool}, []string{"-d", pool}
+	}
+	join := func(parts ...[]string) []string {
+		var spec []string
+		for _, part := range parts {
+			spec = append(spec, part...)
+		}
+		return append(spec, comment...)
+	}
 	blockedV4, _ := ovBlockedDestinations()
 	for _, blocked := range blockedV4 {
-		rules = append(rules, vpnIPTRule{"filter", "FORWARD", append([]string{
-			"-i", iface, "-d", blocked, "-j", "REJECT",
-		}, comment...)})
+		source := in
+		if iface == "" {
+			source = fromPool
+		}
+		rules = append(rules, vpnIPTRule{"filter", "FORWARD", join(source, []string{"-d", blocked, "-j", "REJECT"})})
+	}
+	mssMatch := out
+	if iface == "" {
+		mssMatch = toPool
 	}
 	rules = append(rules,
-		vpnIPTRule{"nat", "POSTROUTING", append([]string{
-			"-s", pool, "-o", egress, "-j", "MASQUERADE",
-		}, comment...)},
-		vpnIPTRule{"filter", "FORWARD", append([]string{
-			"-i", iface, "-o", egress, "-s", pool, "-j", "ACCEPT",
-		}, comment...)},
-		vpnIPTRule{"filter", "FORWARD", append([]string{
-			"-i", egress, "-o", iface,
-			"-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT",
-		}, comment...)},
-		vpnIPTRule{"filter", "FORWARD", append([]string{
-			"-o", iface, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN",
-			"-j", "TCPMSS", "--clamp-mss-to-pmtu",
-		}, comment...)},
+		vpnIPTRule{"nat", "POSTROUTING", join([]string{"-s", pool, "-o", egress, "-j", "MASQUERADE"})},
+		vpnIPTRule{"filter", "FORWARD", join(in, []string{"-o", egress, "-s", pool, "-j", "ACCEPT"})},
+		vpnIPTRule{"filter", "FORWARD", join([]string{"-i", egress}, out, toPoolIf(iface == "", toPool), []string{"-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"})},
+		vpnIPTRule{"filter", "FORWARD", join(mssMatch, []string{"-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"})},
 	)
 	return rules
 }
@@ -210,4 +219,11 @@ func firewalldRunning() bool {
 	}
 	out, err := exec.Command("firewall-cmd", "--state").CombinedOutput()
 	return err == nil && strings.TrimSpace(string(out)) == "running"
+}
+
+func toPoolIf(enabled bool, match []string) []string {
+	if enabled {
+		return match
+	}
+	return nil
 }

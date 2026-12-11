@@ -31,7 +31,11 @@ func TestIKEv2ConfigAuthenticationModes(t *testing.T) {
 		"esp_proposals": "aes256-sha256",
 	}}
 	config := ikev2IPSecConfig(inbound, "/cert.pem", "/ca.pem")
-	for _, expected := range []string{"rightauth=pubkey", "rightauth2=eap-mschapv2", "leftid=vpn.example.com", "rightsourceip=%rebecca-ikev2"} {
+	pool := "rightsourceip=10.70.0.0/24"
+	if ikev2SQLPoolSupported() {
+		pool = "rightsourceip=%rebecca-ikev2"
+	}
+	for _, expected := range []string{"rightauth=pubkey", "rightauth2=eap-mschapv2", "leftid=vpn.example.com", pool} {
 		if !strings.Contains(config, expected) {
 			t.Fatalf("missing %q in:\n%s", expected, config)
 		}
@@ -148,5 +152,24 @@ func TestAnyConnectScriptsEnforceExpiryAndQuota(t *testing.T) {
 				t.Fatalf("script does not enforce %q:\n%s", expected, script)
 			}
 		}
+	}
+}
+
+func TestIKEv2ConfigUsesIPsecBooleans(t *testing.T) {
+	config := ikev2IPSecConfig(remoteAccessRuntimeInbound{Settings: map[string]any{"mobike": true, "reauth": false}}, "/c", "/ca")
+	for _, want := range []string{"mobike=yes", "reauth=no"} {
+		if !strings.Contains(config, want) {
+			t.Fatalf("ipsec.conf must contain %q:\n%s", want, config)
+		}
+	}
+}
+
+func TestIKEv2UsesPlainPoolWhenSQLPluginsAreMissing(t *testing.T) {
+	config := ikev2IPSecConfig(remoteAccessRuntimeInbound{Settings: map[string]any{"ipv4_pool_cidr": "10.70.0.0/16"}}, "/c", "/ca")
+	if ikev2SQLPoolSupported() {
+		t.Skip("strongSwan SQL pool plugins are installed here")
+	}
+	if !strings.Contains(config, "rightsourceip=10.70.0.0/16") || strings.Contains(config, "%rebecca-ikev2") {
+		t.Fatalf("a plain pool is required without the SQL plugins:\n%s", config)
 	}
 }
