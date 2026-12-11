@@ -99,3 +99,17 @@ func TestPPPCollectUsageReadsLiveInterfaceDeltas(t *testing.T) {
 		t.Fatalf("second collect should have no duplicate delta: %#v", stats)
 	}
 }
+
+func TestPPPHooksIgnoreOtherProtocolSessions(t *testing.T) {
+	up := l2tpIPUpScript("/tmp/users.tsv", "/tmp/usage.tsv", "/tmp/sessions.tsv", "/tmp/callback.env", "/tmp/vpn-sessions.tsv", "l2")
+	down := l2tpIPDownScript("/tmp/users.tsv", "/tmp/usage.tsv", "/tmp/accounting.tsv", "/tmp/sessions.tsv", "/tmp/callback.env", "/tmp/vpn-sessions.tsv", "l2")
+	pptpDown := pptpIPDownScript("/tmp/users.tsv", "/tmp/usage.tsv", "/tmp/accounting.tsv", "/tmp/sessions.tsv")
+	for name, script := range map[string]string{"up": up, "down": down} {
+		if !strings.Contains(script, "\"\"|rebecca-l2tp) ;;") {
+			t.Fatalf("ip-%s script does not filter on ipparam:\n%s", name, script)
+		}
+	}
+	if !strings.Contains(pptpDown, "\"\"|rebecca-pptp) ;;") || strings.Contains(pptpDown, "rebecca-l2tp") {
+		t.Fatalf("pptp ip-down script filters on the wrong ipparam:\n%s", pptpDown)
+	}
+}

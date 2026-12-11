@@ -693,6 +693,10 @@ func l2tpIPUpScript(usersPath string, usagePath string, sessionsPath string, cal
 USERS=%q
 USAGE=%q
 SESSIONS=%q
+case "${IPPARAM:-${6:-}}" in
+  ""|rebecca-l2tp) ;;
+  *) exit 0 ;;
+esac
 now=$(date +%%s)
 %s
 touch "$USAGE" 2>/dev/null || true
@@ -750,6 +754,10 @@ USAGE=%q
 ACCOUNTING=%q
 ACCOUNTING_LOCK="${ACCOUNTING}.lock"
 SESSIONS=%q
+case "${IPPARAM:-${6:-}}" in
+  ""|rebecca-l2tp) ;;
+  *) exit 0 ;;
+esac
 %s
 uid=$(awk -F '\t' -v u="$PEERNAME" '$2 == u { print $1; exit }' "$USERS")
 rx=${BYTES_RCVD:-0}
