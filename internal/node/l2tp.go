@@ -555,6 +555,9 @@ type pppUserSnapshot struct {
 	Username    string
 	UsedTraffic int64
 	DataLimit   int64
+	Status      string
+	Expire      int64
+	HasStatus   bool
 }
 
 type pppSessionSnapshot struct {
@@ -563,9 +566,16 @@ type pppSessionSnapshot struct {
 	PID      string
 }
 
-func collectPPPLiveUsage(baseDir string, protocol string, stats map[string]int64) {
+func collectPPPLiveUsage(baseDir string, protocol string, stats map[string]int64, terminators ...func(pppSessionSnapshot)) {
+	terminate := func(session pppSessionSnapshot) {
+		killL2TPProcess(session.PID)
+		deleteL2TPInterface(session.IFName)
+	}
+	if len(terminators) > 0 && terminators[0] != nil {
+		terminate = terminators[0]
+	}
 	users := readPPPUsers(filepath.Join(baseDir, "users.tsv"))
-	if len(users) == 0 {
+	if users == nil {
 		return
 	}
 	sessions := readPPPSessions(filepath.Join(baseDir, "sessions.tsv"))
@@ -578,7 +588,8 @@ func collectPPPLiveUsage(baseDir string, protocol string, stats map[string]int64
 		active := map[string]struct{}{}
 		for _, session := range sessions {
 			user, ok := users[session.Username]
-			if !ok {
+			if !ok || (user.HasStatus && !remoteAccessUserAvailable(user.Status, user.UsedTraffic, user.DataLimit, user.Expire, time.Now().Unix())) {
+				terminate(session)
 				continue
 			}
 			total, ok := pppInterfaceBytes(session.IFName)
@@ -600,8 +611,7 @@ func collectPPPLiveUsage(baseDir string, protocol string, stats map[string]int64
 			record.Total = total
 			records[sessionID] = record
 			if user.DataLimit > 0 && record.Base+total >= user.DataLimit {
-				killL2TPProcess(session.PID)
-				deleteL2TPInterface(session.IFName)
+				terminate(session)
 			}
 		}
 		for sessionID := range records {
@@ -628,12 +638,18 @@ func readPPPUsers(path string) map[string]pppUserSnapshot {
 		}
 		used, _ := strconv.ParseInt(parts[4], 10, 64)
 		limit, _ := strconv.ParseInt(parts[5], 10, 64)
-		users[parts[1]] = pppUserSnapshot{
+		snapshot := pppUserSnapshot{
 			UserID:      parts[0],
 			Username:    parts[1],
 			UsedTraffic: used,
 			DataLimit:   limit,
 		}
+		if len(parts) >= 8 {
+			snapshot.Status = parts[6]
+			snapshot.Expire, _ = strconv.ParseInt(parts[7], 10, 64)
+			snapshot.HasStatus = true
+		}
+		users[parts[1]] = snapshot
 	}
 	return users
 }

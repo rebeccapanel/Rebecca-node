@@ -3,6 +3,7 @@
 package node
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"crypto/tls"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,7 +20,14 @@ import (
 )
 
 func (m *extraVPNManager) applySSTPLocked(inbounds []extraRuntimeInbound, callback *vpnSessionCallback) error {
+	wanted := map[string]struct{}{}
+	for _, inbound := range inbounds {
+		wanted[inbound.Tag] = struct{}{}
+	}
 	for tag, process := range m.sstpProcesses {
+		if _, keep := wanted[tag]; keep {
+			continue
+		}
 		stopManagedProcess(process)
 		_ = removeExtraVPNNetworking("sstp_" + safeName(tag))
 		delete(m.sstpProcesses, tag)
@@ -53,6 +62,9 @@ func (m *extraVPNManager) startSSTPLocked(inbound extraRuntimeInbound, callback 
 	if _, err := tls.X509KeyPair([]byte(cert), []byte(key)); err != nil {
 		return fmt.Errorf("server certificate and key do not match: %w", err)
 	}
+	oldCert, _ := os.ReadFile(filepath.Join(dir, "server.crt"))
+	oldKey, _ := os.ReadFile(filepath.Join(dir, "server.key"))
+	oldConf, _ := os.ReadFile(filepath.Join(dir, "accel-ppp.conf"))
 	if err := writeFileAtomic(filepath.Join(dir, "server.crt"), []byte(cert), 0o600); err != nil {
 		return err
 	}
@@ -106,6 +118,14 @@ func (m *extraVPNManager) startSSTPLocked(inbound extraRuntimeInbound, callback 
 	}
 	if err := applyRemoteAccessNetworking("sstp_"+safeName(inbound.Tag), iface, converted); err != nil {
 		return err
+	}
+	if existing, running := m.sstpProcesses[inbound.Tag]; running {
+		if processExists(existing.pid) && bytes.Equal(oldConf, []byte(config)) && bytes.Equal(oldCert, []byte(cert)) && bytes.Equal(oldKey, []byte(key)) {
+			_ = exec.Command(filepath.Join(accelRoot, "bin", "accel-cmd"), "-p", strconv.Itoa(cliPort), "reload").Run()
+			return nil
+		}
+		stopManagedProcess(existing)
+		delete(m.sstpProcesses, inbound.Tag)
 	}
 	logFile, err := os.OpenFile(filepath.Join(dir, "accel.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -327,7 +347,12 @@ func (m *extraVPNManager) collectSSTPUsageLocked() []xray.UserStat {
 		for key, value := range drainVPNDisconnects(dir, false) {
 			stats[key.UID] = value
 		}
-		collectPPPLiveUsage(dir, "sstp", stats)
+		cliPort := deterministicPort("sstp-cli:"+inbound.Tag, 22000, 39999)
+		collectPPPLiveUsage(dir, "sstp", stats, func(session pppSessionSnapshot) {
+			if session.IFName != "" {
+				_ = exec.Command(filepath.Join(accelRoot, "bin", "accel-cmd"), "-p", strconv.Itoa(cliPort), "terminate", "if", session.IFName, "hard").Run()
+			}
+		})
 		for uid, value := range stats {
 			addUserUsage(totals, uid, inbound.Tag, value)
 		}

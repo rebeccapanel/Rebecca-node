@@ -47,9 +47,33 @@ type remoteAccessRuntimeUser struct {
 }
 
 type remoteAccessManager struct {
-	baseDir     string
-	installMode string
-	mu          sync.Mutex
+	baseDir        string
+	installMode    string
+	mu             sync.Mutex
+	ikev2Pending   map[string]int64
+	ikev2Active    bool
+	ikev2PollStart sync.Once
+}
+
+func (m *remoteAccessManager) startIKEv2Poller() {
+	m.ikev2PollStart.Do(func() {
+		go func() {
+			for range time.Tick(2 * time.Second) {
+				m.mu.Lock()
+				if m.ikev2Active {
+					stats := map[string]int64{}
+					m.collectIKEv2Live(filepath.Join(m.baseDir, "ikev2"), stats)
+					if m.ikev2Pending == nil {
+						m.ikev2Pending = map[string]int64{}
+					}
+					for key, value := range stats {
+						m.ikev2Pending[key] += value
+					}
+				}
+				m.mu.Unlock()
+			}
+		}()
+	})
 }
 
 func (m *remoteAccessManager) sessionsPath() string {
@@ -95,6 +119,8 @@ func (m *remoteAccessManager) apply(protocol string, config *remoteAccessRuntime
 		return m.stop(protocol)
 	}
 	if protocol == "ikev2" {
+		m.ikev2Active = true
+		m.startIKEv2Poller()
 		return m.applyIKEv2(config.Inbounds[0], config.SessionCallback)
 	}
 	return m.applyAnyConnect(config.Inbounds, config.SessionCallback)
@@ -557,7 +583,7 @@ touch "$ACCOUNTING"
     printf '%%s\t%%s\n' "$uid" "$delta" >> "$USAGE"
   fi
   tmp="${ACCOUNTING}.$$"
-  awk -F '\t' -v sid="$ID" '$1 != sid { print }' "$ACCOUNTING" > "$tmp"
+  awk -F '\t' -v OFS='\t' -v sid="$ID" -v total="$total" '$1 == sid { $3 = total } { print }' "$ACCOUNTING" > "$tmp"
   mv "$tmp" "$ACCOUNTING"
   chmod 600 "$ACCOUNTING"
 ) 9>"${ACCOUNTING}.lock"
@@ -631,6 +657,7 @@ func (m *remoteAccessManager) stop(protocol string) error {
 		return nil
 	}
 	if protocol == "ikev2" {
+		m.ikev2Active = false
 		_ = updateManagedBlock("/etc/ipsec.conf", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", "")
 		_ = updateManagedBlock("/etc/ipsec.secrets", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", "")
 		_ = runOptional("ipsec", "reload")
@@ -932,6 +959,10 @@ func (m *remoteAccessManager) CollectUsage(protocol string) []xray.UserStat {
 			m.collectAnyConnectLive(dir, stats)
 		} else if protocol == "ikev2" {
 			m.collectIKEv2Live(dir, stats)
+			for key, value := range m.ikev2Pending {
+				stats[key] += value
+			}
+			m.ikev2Pending = nil
 		}
 		file, err := os.Open(filepath.Join(dir, "usage.tsv"))
 		if err == nil {
@@ -953,9 +984,15 @@ func (m *remoteAccessManager) CollectUsage(protocol string) []xray.UserStat {
 	return userUsageStats(totals)
 }
 
+type ikev2Child struct {
+	ID    string
+	Bytes int64
+}
+
 type ikev2Session struct {
 	ID, Username, ClientIP, AssignedIP string
 	Bytes                              int64
+	Children                           []ikev2Child
 }
 
 var (
@@ -966,6 +1003,7 @@ var (
 	ikev2BytesOutRx  = regexp.MustCompile(`bytes-out=([0-9]+)`)
 	ikev2RemoteTSRx  = regexp.MustCompile(`remote-ts=\[([0-9a-fA-F:.]+)/[0-9]+\]`)
 	ikev2RemoteVIPRx = regexp.MustCompile(`remote-vips=\[([0-9a-fA-F:.]+)`)
+	ikev2ChildRx     = regexp.MustCompile(`\{name=[^\s{}]+\s+uniqueid=([0-9]+)`)
 )
 
 func parseIKEv2SAs(raw string) []ikev2Session {
@@ -989,13 +1027,37 @@ func parseIKEv2SAs(raw string) []ikev2Session {
 		} else if match := ikev2RemoteVIPRx.FindStringSubmatch(chunk); match != nil {
 			session.AssignedIP = match[1]
 		}
-		for _, match := range ikev2BytesInRx.FindAllStringSubmatch(chunk, -1) {
-			value, _ := strconv.ParseInt(match[1], 10, 64)
-			session.Bytes += value
+		childStarts := ikev2ChildRx.FindAllStringSubmatchIndex(chunk, -1)
+		for j, childLoc := range childStarts {
+			childEnd := len(chunk)
+			if j+1 < len(childStarts) {
+				childEnd = childStarts[j+1][0]
+			}
+			childChunk := chunk[childLoc[0]:childEnd]
+			child := ikev2Child{ID: chunk[childLoc[2]:childLoc[3]]}
+			if match := ikev2BytesInRx.FindStringSubmatch(childChunk); match != nil {
+				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.Bytes += value
+			}
+			if match := ikev2BytesOutRx.FindStringSubmatch(childChunk); match != nil {
+				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.Bytes += value
+			}
+			session.Children = append(session.Children, child)
+			session.Bytes += child.Bytes
 		}
-		for _, match := range ikev2BytesOutRx.FindAllStringSubmatch(chunk, -1) {
-			value, _ := strconv.ParseInt(match[1], 10, 64)
-			session.Bytes += value
+		if len(childStarts) == 0 {
+			child := ikev2Child{ID: "0"}
+			if match := ikev2BytesInRx.FindStringSubmatch(chunk); match != nil {
+				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.Bytes += value
+			}
+			if match := ikev2BytesOutRx.FindStringSubmatch(chunk); match != nil {
+				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.Bytes += value
+			}
+			session.Children = append(session.Children, child)
+			session.Bytes += child.Bytes
 		}
 		if session.Username != "" {
 			result = append(result, session)
@@ -1036,10 +1098,20 @@ func (m *remoteAccessManager) collectIKEv2Live(dir string, stats map[string]int6
 		if record.UserID == "" {
 			record.UserID, record.Base = strconv.FormatInt(user.UserID, 10), user.Used
 		}
-		if accounting && session.Bytes > record.Total {
-			stats["ikev2:"+record.UserID] += session.Bytes - record.Total
+		var counted int64
+		for _, child := range session.Children {
+			childKey := "c:" + session.ID + ":" + child.ID
+			childRecord := records[childKey]
+			if child.Bytes > childRecord.Total {
+				counted += child.Bytes - childRecord.Total
+			}
+			childRecord.UserID, childRecord.Base, childRecord.Total = record.UserID, record.Base, child.Bytes
+			records[childKey], active[childKey] = childRecord, struct{}{}
 		}
-		record.Total = session.Bytes
+		if accounting && counted > 0 {
+			stats["ikev2:"+record.UserID] += counted
+		}
+		record.Total += counted
 		records[session.ID], active[session.ID] = record, struct{}{}
 		if !remoteAccessSnapshotAvailable(user, now) {
 			_ = exec.Command("swanctl", "--terminate", "--ike-id", session.ID).Run()
@@ -1060,8 +1132,10 @@ func (m *remoteAccessManager) collectIKEv2Live(dir string, stats map[string]int6
 		if _, ok := active[sessionID]; ok {
 			continue
 		}
-		uid, _ := strconv.ParseInt(record.UserID, 10, 64)
-		vpnReleaseGoSession(m.sessionsPath(), callback, vpnSessionEvent{UserID: uid, Protocol: "ikev2", InboundTag: inboundTag, SessionID: sessionID, Event: "stop"})
+		if !strings.HasPrefix(sessionID, "c:") {
+			uid, _ := strconv.ParseInt(record.UserID, 10, 64)
+			vpnReleaseGoSession(m.sessionsPath(), callback, vpnSessionEvent{UserID: uid, Protocol: "ikev2", InboundTag: inboundTag, SessionID: sessionID, Event: "stop"})
+		}
 		delete(records, sessionID)
 	}
 	writeOVAccounting(accountingPath, records)
