@@ -17,6 +17,7 @@ type extraVPNManager struct {
 	runtime       *extraRuntime
 	sstpProcesses map[string]managedProcess
 	awgProcesses  map[string]managedProcess
+	awgFingerprints map[string]string
 	greLearner    *greLearner
 }
 
@@ -31,6 +32,7 @@ func newExtraVPNManager(dataDir, installMode string, updateChannel func() string
 		updateChannel: updateChannel,
 		sstpProcesses: map[string]managedProcess{},
 		awgProcesses:  map[string]managedProcess{},
+		awgFingerprints: map[string]string{},
 		greLearner:    newGRELearner(),
 	}
 }

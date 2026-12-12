@@ -154,7 +154,12 @@ func (m *remoteAccessManager) applyIKEv2(inbound remoteAccessRuntimeInbound, cal
 	if err := writePEMSetting(caPath, inbound.Settings, "ca_certificate"); err != nil {
 		return err
 	}
-	if err := updateManagedBlock("/etc/ipsec.conf", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", ikev2IPSecConfig(inbound, certPath, caPath)); err != nil {
+	updownPath := filepath.Join(dir, "updown.sh")
+	if err := writeFileIfChanged(updownPath, []byte(ikev2UpdownScript(filepath.Join(dir, "users.tsv"), filepath.Join(dir, "usage.tsv"), filepath.Join(dir, "accounting.tsv"))), 0o755); err != nil {
+		return err
+	}
+	_ = os.Chmod(updownPath, 0o755)
+	if err := updateManagedBlock("/etc/ipsec.conf", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", ikev2IPSecConfig(inbound, certPath, caPath)+"  leftupdown="+updownPath+"\n"); err != nil {
 		return err
 	}
 	if err := updateManagedBlock("/etc/ipsec.secrets", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", ikev2Secrets(inbound, keyPath)); err != nil {
@@ -1359,7 +1364,7 @@ func allowCharonAppArmor(dir string) {
 	if err := os.MkdirAll("/etc/apparmor.d/local", 0o755); err != nil {
 		return
 	}
-	if err := updateManagedBlock("/etc/apparmor.d/local/usr.lib.ipsec.charon", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", dir+"/** rwk,\n"); err != nil {
+	if err := updateManagedBlock("/etc/apparmor.d/local/usr.lib.ipsec.charon", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", dir+"/** rwk,\n"+dir+"/updown.sh Ux,\n"); err != nil {
 		return
 	}
 	if parser, err := exec.LookPath("apparmor_parser"); err == nil {
@@ -1369,4 +1374,41 @@ func allowCharonAppArmor(dir string) {
 
 func anyConnectOcctlSocket(dir string) string {
 	return filepath.Join(dir, "occtl.sock")
+}
+
+func ikev2UpdownScript(usersPath string, usagePath string, accountingPath string) string {
+	return fmt.Sprintf(`#!/bin/sh
+USERS=%q
+USAGE=%q
+ACCOUNTING=%q
+case "$PLUTO_VERB" in
+  down-client*|down-host*) ;;
+  *) exit 0 ;;
+esac
+sid="${PLUTO_UNIQUEID:-}"
+[ -n "$sid" ] || exit 0
+total=$(( ${PLUTO_BYTES_IN:-0} + ${PLUTO_BYTES_OUT:-0} ))
+[ "$total" -gt 0 ] || exit 0
+peer_ip="${PLUTO_PEER_CLIENT%%%%/*}"
+uid=$(awk -F '\t' -v u="$PLUTO_PEER_ID" -v ip="$peer_ip" '($2 == u && u != "") || ($4 == ip && ip != "") { print $1; exit }' "$USERS")
+[ -n "$uid" ] || exit 0
+touch "$ACCOUNTING"
+(
+  flock -x 9 || exit 0
+  previous=$(awk -F '\t' -v prefix="c:$sid:" 'index($1, prefix) == 1 && $3 + 0 > m { m = $3 + 0 } END { print m + 0 }' "$ACCOUNTING")
+  case "$previous" in ''|*[!0-9]*) previous=0 ;; esac
+  delta=$((total - previous))
+  if [ "$delta" -gt 0 ]; then
+    printf '%%s\t%%s\n' "$uid" "$delta" >> "$USAGE"
+    tmp="${ACCOUNTING}.$$"
+    awk -F '\t' -v OFS='\t' -v prefix="c:$sid:" -v total="$total" 'index($1, prefix) == 1 { $3 = total } { print }' "$ACCOUNTING" > "$tmp"
+    if ! grep -q "^c:$sid:" "$tmp"; then
+      printf 'c:%%s:d\t%%s\t%%s\t0\t0\n' "$sid" "$uid" "$total" >> "$tmp"
+    fi
+    mv "$tmp" "$ACCOUNTING"
+    chmod 600 "$ACCOUNTING"
+  fi
+) 9>"${ACCOUNTING}.lock"
+exit 0
+`, usersPath, usagePath, accountingPath)
 }

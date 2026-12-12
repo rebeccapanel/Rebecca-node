@@ -36,7 +36,21 @@ type awgUsageState struct {
 }
 
 func (m *extraVPNManager) applyAWGLocked(inbounds []extraRuntimeInbound, callback *vpnSessionCallback) error {
+	if m.awgFingerprints == nil {
+		m.awgFingerprints = map[string]string{}
+	}
+	kept := map[string]struct{}{}
+	for _, inbound := range inbounds {
+		if m.syncAWGInPlace(inbound) {
+			kept[inbound.Tag] = struct{}{}
+		}
+	}
 	for tag, process := range m.awgProcesses {
+		if _, ok := kept[tag]; ok {
+			continue
+		}
+		delete(m.awgFingerprints, tag)
+		removeIPAccounting(ipAccountingTable("awg_" + safeName(tag)))
 		iface := awgIfaceName(tag)
 		stopManagedProcess(process)
 		_ = exec.Command("ip", "link", "del", "dev", iface).Run()
@@ -62,6 +76,9 @@ func (m *extraVPNManager) applyAWGLocked(inbounds []extraRuntimeInbound, callbac
 		return err
 	}
 	for _, inbound := range inbounds {
+		if _, ok := kept[inbound.Tag]; ok {
+			continue
+		}
 		if err := m.startAWGLocked(awgGo, awg, inbound); err != nil {
 			return fmt.Errorf("AmneziaWG inbound %s: %w", inbound.Tag, err)
 		}
@@ -149,7 +166,9 @@ func (m *extraVPNManager) startAWGLocked(awgGo, awg string, inbound extraRuntime
 		}
 		_ = wgRemoveTProxy(context.Background(), iface)
 	}
+	_ = ensureIPAccounting(ipAccountingTable("awg_"+safeName(inbound.Tag)), iface)
 	m.awgProcesses[inbound.Tag] = managedProcess{pid: command.Process.Pid}
+	m.awgFingerprints[inbound.Tag] = awgFingerprint(inbound)
 	go func() { _ = command.Wait(); _ = logFile.Close() }()
 	return nil
 }
@@ -237,6 +256,14 @@ func (m *extraVPNManager) collectAWGUsageLocked() []xray.UserStat {
 		}
 		statePath := filepath.Join(m.baseDir, "amneziawg", safeName(inbound.Tag), "usage.json")
 		state := loadAWGUsageState(statePath)
+		owners := map[string]string{}
+		for _, peer := range inbound.Peers {
+			owners[wgPeerAddressHost(peer.Address)] = strconv.FormatInt(peer.UserID, 10)
+		}
+		acctDeltas, acct := collectIPAccounting(filepath.Join(m.baseDir, "amneziawg", safeName(inbound.Tag), "ipacct.json"), ipAccountingTable("awg_"+safeName(inbound.Tag)), owners)
+		for uid, delta := range acctDeltas {
+			addUserUsage(totals, "amneziawg:"+uid, inbound.Tag, delta)
+		}
 		nextCounters, nextSessions := map[string]int64{}, map[string]wgSessionState{}
 		for _, snapshot := range peers {
 			peer, ok := byKey[snapshot.PublicKey]
@@ -245,7 +272,7 @@ func (m *extraVPNManager) collectAWGUsageLocked() []xray.UserStat {
 			}
 			current := snapshot.RX + snapshot.TX
 			nextCounters[snapshot.PublicKey] = current
-			if previous, ok := state.Counters[snapshot.PublicKey]; ok && current >= previous && current > previous {
+			if previous, ok := state.Counters[snapshot.PublicKey]; ok && current >= previous && current > previous && !acct {
 				addUserUsage(totals, "amneziawg:"+strconv.FormatInt(peer.UserID, 10), inbound.Tag, current-previous)
 			}
 			if peer.DataLimit != nil && *peer.DataLimit > 0 && peer.UsedTraffic+current >= *peer.DataLimit {
@@ -333,3 +360,35 @@ func saveAWGUsageState(path string, state awgUsageState) {
 }
 
 func awgIfaceName(tag string) string { return wgIfaceName("awg:" + tag) }
+
+func awgFingerprint(inbound extraRuntimeInbound) string {
+	raw, _ := json.Marshal(struct {
+		Tag        string
+		Port       int
+		TunnelPort int
+		TunnelTag  string
+		Settings   map[string]any
+	}{inbound.Tag, inbound.Port, inbound.TunnelPort, inbound.TunnelTag, inbound.Settings})
+	return string(raw)
+}
+
+func (m *extraVPNManager) syncAWGInPlace(inbound extraRuntimeInbound) bool {
+	process, ok := m.awgProcesses[inbound.Tag]
+	if !ok || !processExists(process.pid) || m.awgFingerprints[inbound.Tag] != awgFingerprint(inbound) {
+		return false
+	}
+	iface := awgIfaceName(inbound.Tag)
+	if !wgLinkExists(context.Background(), iface) {
+		return false
+	}
+	config, err := awgConfig(inbound)
+	if err != nil {
+		return false
+	}
+	awg := filepath.Join(m.baseDir, "bin", "awg")
+	configPath := filepath.Join(m.baseDir, "amneziawg", safeName(inbound.Tag), "awg.conf")
+	if writeFileAtomic(configPath, []byte(config), 0o600) != nil {
+		return false
+	}
+	return exec.Command(awg, "syncconf", iface, configPath).Run() == nil
+}

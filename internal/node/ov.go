@@ -63,6 +63,9 @@ const ovDCODataCiphers = "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"
 type ovUserSnapshot struct {
 	UserID      string
 	Username    string
+	IPv4        string
+	Status      string
+	Expire      int64
 	UsedTraffic int64
 	DataLimit   int64
 }
@@ -268,6 +271,11 @@ func (m *ovManager) applyInbound(inbound ovRuntimeInbound, restart bool) error {
 			return fmt.Errorf("apply OV direct NAT %s: %w", inbound.Tag, err)
 		}
 	}
+	if ensureIPAccounting(ipAccountingTable("ov_"+name), tunName(inbound.Tag)) {
+		_ = os.WriteFile(filepath.Join(dir, ipAccountingMarker), []byte("1"), 0o600)
+	} else {
+		_ = os.Remove(filepath.Join(dir, ipAccountingMarker))
+	}
 	if !restart {
 		return nil
 	}
@@ -311,6 +319,7 @@ func (m *ovManager) pruneRemovedInbounds(desired map[string]struct{}) error {
 		if _, ok := desired[name]; ok {
 			continue
 		}
+		removeIPAccounting(ipAccountingTable("ov_" + name))
 		m.stopInboundName(name)
 		if err := os.RemoveAll(filepath.Join(m.baseDir, name)); err != nil {
 			return err
@@ -387,11 +396,29 @@ func (m *ovManager) collectLiveUsageLocked(stats map[userUsageKey]int64) {
 				users := readOVUsers(filepath.Join(dir, "users.tsv"))
 				if users != nil {
 					for _, name := range readOVStatusUsernames(filepath.Join(dir, "status.log")) {
-						if _, allowed := users[name]; !allowed {
+						if user, allowed := users[name]; !allowed || !remoteAccessUserAvailable(user.Status, user.UsedTraffic, user.DataLimit, user.Expire, time.Now().Unix()) {
 							killOVClient(dir, name)
 						}
 					}
 				}
+				acct := false
+				if users != nil {
+					if _, err := os.Stat(filepath.Join(dir, ipAccountingMarker)); err == nil {
+						owners := map[string]string{}
+						for _, user := range users {
+							if user.IPv4 != "" {
+								owners[user.IPv4] = user.UserID
+							}
+						}
+						if deltas, ok := collectIPAccounting(filepath.Join(dir, "ipacct.json"), ipAccountingTable("ov_"+entry.Name()), owners); ok {
+							acct = true
+							for uid, delta := range deltas {
+								addUserUsage(stats, "openvpn:"+uid, inboundTag, delta)
+							}
+						}
+					}
+				}
+				m.releaseStaleOVSessions(dir, inboundTag, entry.Name())
 				for _, session := range readOVStatus(filepath.Join(dir, "status.log"), users) {
 					listed[session.SessionID] = struct{}{}
 					record := records[session.SessionID]
@@ -404,7 +431,7 @@ func (m *ovManager) collectLiveUsageLocked(stats map[userUsageKey]int64) {
 					if record.Base <= 0 {
 						record.Base = session.Base
 					}
-					if session.Total > record.Total {
+					if !acct && session.Total > record.Total {
 						addUserUsage(stats, "openvpn:"+session.UserID, inboundTag, session.Total-record.Total)
 					}
 					record.Total = session.Total
@@ -437,12 +464,21 @@ func readOVUsers(path string) map[string]ovUserSnapshot {
 		}
 		used, _ := strconv.ParseInt(parts[4], 10, 64)
 		limit, _ := strconv.ParseInt(parts[5], 10, 64)
+		var status string
+		var expire int64
+		if len(parts) > 7 {
+			status = parts[6]
+			expire, _ = strconv.ParseInt(parts[7], 10, 64)
+		}
 		if parts[1] == "" || parts[0] == "" {
 			continue
 		}
 		users[parts[1]] = ovUserSnapshot{
 			UserID:      parts[0],
 			Username:    parts[1],
+			IPv4:        ipv4Field(parts),
+			Status:      status,
+			Expire:      expire,
 			UsedTraffic: used,
 			DataLimit:   limit,
 		}
@@ -1174,7 +1210,7 @@ if [ -n "$uid" ] && [ "$total" -gt 0 ]; then
     previous=$(awk -F '\t' -v sid="$session" '$1 == sid { print ($5 == "1" ? 0 : $3); found=1; exit } END { if (!found) print 0 }' "$ACCOUNTING")
     case "$previous" in ''|*[!0-9]*) previous=0 ;; esac
     delta=$((total - previous))
-    if [ "$delta" -gt 0 ]; then
+    if [ "$delta" -gt 0 ] && [ ! -f "$(dirname "$USERS")/ipacct.on" ]; then
       printf 'openvpn:%%s\t%%s\t%%s\n' "$uid" "$delta" "$INBOUND_TAG" >> "$USAGE"
     fi
     tmp="${ACCOUNTING}.$$"
@@ -1385,4 +1421,60 @@ func boolValue(value any, fallback bool) bool {
 		return typed != 0
 	}
 	return fallback
+}
+
+func (m *ovManager) releaseStaleOVSessions(dir, inboundTag, tag string) {
+	statusPath := filepath.Join(dir, "status.log")
+	info, err := os.Stat(statusPath)
+	if err != nil || time.Since(info.ModTime()) > 45*time.Second {
+		return
+	}
+	live := map[string]struct{}{}
+	file, err := os.Open(statusPath)
+	if err != nil {
+		return
+	}
+	reader := csv.NewReader(file)
+	reader.FieldsPerRecord = -1
+	for {
+		record, readErr := reader.Read()
+		if readErr != nil {
+			break
+		}
+		if len(record) >= 3 && record[0] == "CLIENT_LIST" {
+			live[safeName("ov:"+strings.TrimSpace(record[2])+":"+strings.TrimSpace(record[1]))] = struct{}{}
+		}
+	}
+	_ = file.Close()
+	path := vpnSessionsPath(m.baseDir)
+	var stale [][]string
+	_ = withVPNSessionLock(path, func() {
+		records := vpnSessionRecordsLocked(path)
+		kept := make([][]string, 0, len(records))
+		now := time.Now().Unix()
+		for _, record := range records {
+			if len(record) >= 7 && record[1] == "ov" && record[2] == tag {
+				started, _ := strconv.ParseInt(record[6], 10, 64)
+				if _, ok := live[record[3]]; !ok && started > 0 && now-started > 45 {
+					stale = append(stale, record)
+					continue
+				}
+			}
+			kept = append(kept, record)
+		}
+		if len(stale) > 0 {
+			vpnWriteSessionRecordsLocked(path, kept)
+		}
+	})
+	callback := (*vpnSessionCallback)(nil)
+	if runtimeConfig := m.currentRuntime(); runtimeConfig != nil {
+		callback = runtimeConfig.SessionCallback
+	}
+	for _, record := range stale {
+		uid, _ := strconv.ParseInt(record[0], 10, 64)
+		if uid <= 0 {
+			continue
+		}
+		go vpnNotifySession(callback, vpnSessionEvent{UserID: uid, Protocol: "ov", InboundTag: inboundTag, SessionID: record[3], AssignedIP: record[4], ClientIP: record[5], Event: "stop"})
+	}
 }
