@@ -15,6 +15,8 @@ import (
 
 	nodev1 "github.com/rebeccapanel/rebecca-node/internal/proto/node/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -27,6 +29,7 @@ type operationReceipt struct {
 	Method     string `json:"method"`
 	Response   []byte `json:"response"`
 	RecordedAt int64  `json:"recorded_at"`
+	Pending    bool   `json:"pending,omitempty"`
 }
 
 type operationDeduper struct {
@@ -65,6 +68,7 @@ func (d *operationDeduper) load() {
 		return
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 4096), maxOperationJournalSize)
 	for scanner.Scan() {
 		var entry operationJournalEntry
 		if json.Unmarshal(scanner.Bytes(), &entry) == nil && entry.Key != "" {
@@ -81,23 +85,16 @@ func (d *operationDeduper) load() {
 func (d *operationDeduper) unaryServerInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	operationID := requestOperationID(req)
 	newResponse := mutationResponse(info.FullMethod)
+	protected := requiresOperationIntent(info.FullMethod)
+	if operationID == "" && protected {
+		return nil, status.Error(codes.InvalidArgument, "operation_id is required for host operations")
+	}
 	if operationID == "" || newResponse == nil {
 		return handler(ctx, req)
 	}
 	key := info.FullMethod + "\x00" + operationID
 	for {
 		d.mu.Lock()
-		if receipt, ok := d.receipts[key]; ok {
-			d.mu.Unlock()
-			response := newResponse()
-			if err := proto.Unmarshal(receipt.Response, response); err == nil {
-				return response, nil
-			}
-			d.mu.Lock()
-			delete(d.receipts, key)
-			d.mu.Unlock()
-			continue
-		}
 		if done, ok := d.inflight[key]; ok {
 			d.mu.Unlock()
 			select {
@@ -106,6 +103,30 @@ func (d *operationDeduper) unaryServerInterceptor(ctx context.Context, req any, 
 			case <-done:
 				continue
 			}
+		}
+		if receipt, ok := d.receipts[key]; ok {
+			if receipt.Pending {
+				d.mu.Unlock()
+				return nil, status.Error(codes.Aborted, "host operation outcome is unknown; verify the node before retrying")
+			}
+			response := newResponse()
+			if err := proto.Unmarshal(receipt.Response, response); err == nil {
+				d.mu.Unlock()
+				return response, nil
+			}
+			if protected {
+				d.mu.Unlock()
+				return nil, status.Error(codes.Aborted, "host operation receipt is unreadable; verify the node before retrying")
+			}
+			delete(d.receipts, key)
+		}
+		if protected {
+			intent := operationReceipt{Method: info.FullMethod, Pending: true, RecordedAt: time.Now().UnixNano()}
+			if err := d.appendLocked(key, intent); err != nil {
+				d.mu.Unlock()
+				return nil, status.Error(codes.Unavailable, "host operation intent could not be persisted")
+			}
+			d.receipts[key] = intent
 		}
 		done := make(chan struct{})
 		d.inflight[key] = done
@@ -117,11 +138,17 @@ func (d *operationDeduper) unaryServerInterceptor(ctx context.Context, req any, 
 			if message, ok := response.(proto.Message); ok {
 				if raw, marshalErr := proto.Marshal(message); marshalErr == nil {
 					receipt := operationReceipt{Method: info.FullMethod, Response: raw, RecordedAt: time.Now().UnixNano()}
-					d.receipts[key] = receipt
-					d.trimLocked()
-					d.appendLocked(key, receipt)
+					if persistErr := d.appendLocked(key, receipt); persistErr != nil && protected {
+						err = status.Error(codes.Aborted, "host operation outcome could not be persisted; verify the node before retrying")
+					} else {
+						d.receipts[key] = receipt
+						d.trimLocked()
+					}
 				}
 			}
+		}
+		if d.journalBytes >= maxOperationJournalSize {
+			d.compactLocked()
 		}
 		delete(d.inflight, key)
 		close(done)
@@ -164,13 +191,33 @@ func mutationResponse(method string) func() proto.Message {
 	}
 }
 
+func requiresOperationIntent(method string) bool {
+	switch method {
+	case nodev1.NodeRuntimeService_UpdateRuntime_FullMethodName,
+		nodev1.NodeRuntimeService_UpdateGeo_FullMethodName,
+		nodev1.NodeRuntimeService_RestartService_FullMethodName,
+		nodev1.NodeRuntimeService_UpdateService_FullMethodName,
+		nodev1.NodeRuntimeService_RebootHost_FullMethodName,
+		nodev1.NodeRuntimeService_ApplyTorProxy_FullMethodName,
+		nodev1.NodeRuntimeService_ConfigureWindscribe_FullMethodName,
+		nodev1.NodeRuntimeService_ConfigurePsiphon_FullMethodName:
+		return true
+	}
+	return false
+}
+
 func (d *operationDeduper) trimLocked() {
 	if len(d.receipts) <= maxOperationReceipts {
 		return
 	}
 	keys := make([]string, 0, len(d.receipts))
-	for key := range d.receipts {
-		keys = append(keys, key)
+	for key, receipt := range d.receipts {
+		if !requiresOperationIntent(receipt.Method) {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) <= maxOperationReceipts {
+		return
 	}
 	sort.Slice(keys, func(i, j int) bool { return d.receipts[keys[i]].RecordedAt < d.receipts[keys[j]].RecordedAt })
 	for _, key := range keys[:len(keys)-maxOperationReceipts] {
@@ -178,29 +225,35 @@ func (d *operationDeduper) trimLocked() {
 	}
 }
 
-func (d *operationDeduper) appendLocked(key string, receipt operationReceipt) {
+func (d *operationDeduper) appendLocked(key string, receipt operationReceipt) error {
 	raw, err := json.Marshal(operationJournalEntry{Key: key, Receipt: receipt})
 	if err != nil {
-		return
+		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(d.path), 0o700); err != nil {
-		return
+	dir := filepath.Dir(d.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
 	}
 	file, err := os.OpenFile(d.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err == nil {
-		_, err = file.Write(append(raw, '\n'))
-		if closeErr := file.Close(); err == nil {
-			err = closeErr
-		}
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(append(raw, '\n'))
+	if err == nil && requiresOperationIntent(receipt.Method) {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
 	}
 	if err != nil {
 		log.Printf("failed to append operation receipt: %v", err)
-		return
+		return err
+	}
+	if receipt.Pending {
+		syncDir(dir)
 	}
 	d.journalBytes += int64(len(raw) + 1)
-	if d.journalBytes >= maxOperationJournalSize {
-		d.compactLocked()
-	}
+	return nil
 }
 
 func (d *operationDeduper) compactLocked() {
@@ -236,6 +289,9 @@ func (d *operationDeduper) compactLocked() {
 			}
 		}
 	}
+	if err == nil {
+		err = tmp.Sync()
+	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
@@ -246,5 +302,6 @@ func (d *operationDeduper) compactLocked() {
 		log.Printf("failed to compact operation receipts: %v", err)
 		return
 	}
+	syncDir(filepath.Dir(d.path))
 	d.journalBytes = size
 }

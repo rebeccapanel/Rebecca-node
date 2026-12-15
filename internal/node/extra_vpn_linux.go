@@ -141,7 +141,8 @@ func (m *extraVPNManager) installAccelBundle() error {
 			return err
 		}
 		clean := filepath.Clean("/" + header.Name)
-		if !strings.HasPrefix(clean, accelRoot+string(os.PathSeparator)) && clean != accelRoot {
+		parentDir := header.Typeflag == tar.TypeDir && strings.HasPrefix(accelRoot+string(os.PathSeparator), clean+string(os.PathSeparator))
+		if !parentDir && !strings.HasPrefix(clean, accelRoot+string(os.PathSeparator)) && clean != accelRoot {
 			return errors.New("accel-ppp archive contains an invalid path")
 		}
 		switch header.Typeflag {

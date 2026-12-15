@@ -47,9 +47,33 @@ type remoteAccessRuntimeUser struct {
 }
 
 type remoteAccessManager struct {
-	baseDir     string
-	installMode string
-	mu          sync.Mutex
+	baseDir        string
+	installMode    string
+	mu             sync.Mutex
+	ikev2Pending   map[string]int64
+	ikev2Active    bool
+	ikev2PollStart sync.Once
+}
+
+func (m *remoteAccessManager) startIKEv2Poller() {
+	m.ikev2PollStart.Do(func() {
+		go func() {
+			for range time.Tick(2 * time.Second) {
+				m.mu.Lock()
+				if m.ikev2Active {
+					stats := map[string]int64{}
+					m.collectIKEv2Live(filepath.Join(m.baseDir, "ikev2"), stats)
+					if m.ikev2Pending == nil {
+						m.ikev2Pending = map[string]int64{}
+					}
+					for key, value := range stats {
+						m.ikev2Pending[key] += value
+					}
+				}
+				m.mu.Unlock()
+			}
+		}()
+	})
 }
 
 func (m *remoteAccessManager) sessionsPath() string {
@@ -95,6 +119,8 @@ func (m *remoteAccessManager) apply(protocol string, config *remoteAccessRuntime
 		return m.stop(protocol)
 	}
 	if protocol == "ikev2" {
+		m.ikev2Active = true
+		m.startIKEv2Poller()
 		return m.applyIKEv2(config.Inbounds[0], config.SessionCallback)
 	}
 	return m.applyAnyConnect(config.Inbounds, config.SessionCallback)
@@ -111,6 +137,7 @@ func (m *remoteAccessManager) applyIKEv2(inbound remoteAccessRuntimeInbound, cal
 	if err := writeRemoteAccessFiles(dir, inbound, callback); err != nil {
 		return err
 	}
+	allowCharonAppArmor(dir)
 	poolConfigChanged, err := configureIKEv2Pool(dir, inbound.Users)
 	if err != nil {
 		return err
@@ -127,7 +154,12 @@ func (m *remoteAccessManager) applyIKEv2(inbound remoteAccessRuntimeInbound, cal
 	if err := writePEMSetting(caPath, inbound.Settings, "ca_certificate"); err != nil {
 		return err
 	}
-	if err := updateManagedBlock("/etc/ipsec.conf", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", ikev2IPSecConfig(inbound, certPath, caPath)); err != nil {
+	updownPath := filepath.Join(dir, "updown.sh")
+	if err := writeFileIfChanged(updownPath, []byte(ikev2UpdownScript(filepath.Join(dir, "users.tsv"), filepath.Join(dir, "usage.tsv"), filepath.Join(dir, "accounting.tsv"))), 0o755); err != nil {
+		return err
+	}
+	_ = os.Chmod(updownPath, 0o755)
+	if err := updateManagedBlock("/etc/ipsec.conf", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", ikev2IPSecConfig(inbound, certPath, caPath)+"  leftupdown="+updownPath+"\n"); err != nil {
 		return err
 	}
 	if err := updateManagedBlock("/etc/ipsec.secrets", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", ikev2Secrets(inbound, keyPath)); err != nil {
@@ -290,14 +322,18 @@ func ikev2IPSecConfig(inbound remoteAccessRuntimeInbound, certPath, caPath strin
 	if rightAuth2 != "" {
 		line(&b, "  rightauth2="+rightAuth2)
 	}
-	line(&b, "  rightsourceip=%rebecca-ikev2")
+	if ikev2SQLPoolSupported() {
+		line(&b, "  rightsourceip=%rebecca-ikev2")
+	} else {
+		line(&b, "  rightsourceip="+firstString(s["ipv4_pool_cidr"], "10.70.0.0/16"))
+	}
 	if dns := stringList(s["dns_servers"]); len(dns) > 0 {
 		line(&b, "  rightdns="+strings.Join(dns, ","))
 	}
 	line(&b, "  eap_identity=%identity")
 	line(&b, "  fragmentation="+firstString(s["fragmentation"], "yes"))
-	line(&b, fmt.Sprintf("  mobike=%s", yesNo(boolValue(s["mobike"], true))))
-	line(&b, fmt.Sprintf("  reauth=%s", yesNo(boolValue(s["reauth"], false))))
+	line(&b, fmt.Sprintf("  mobike=%s", ipsecYesNo(boolValue(s["mobike"], true))))
+	line(&b, fmt.Sprintf("  reauth=%s", ipsecYesNo(boolValue(s["reauth"], false))))
 	line(&b, "  dpdaction=clear")
 	line(&b, fmt.Sprintf("  dpddelay=%ds", boundedInt(s["dpd_delay"], 30, 0, 86400)))
 	line(&b, fmt.Sprintf("  ikelifetime=%ds", boundedInt(s["ike_lifetime"], 10800, 60, 2592000)))
@@ -355,6 +391,7 @@ func anyConnectConfig(inbound remoteAccessRuntimeInbound, dir, name string) stri
 	line(&b, "pid-file = "+filepath.Join(dir, "ocserv.pid"))
 	line(&b, "config-per-user = "+filepath.Join(dir, "users.d"))
 	line(&b, "connect-script = "+filepath.Join(dir, "connect.sh"))
+	line(&b, "disconnect-script = "+filepath.Join(dir, "disconnect.sh"))
 	line(&b, "device = "+anyConnectDevicePrefix(inbound.Port))
 	line(&b, "ipv4-network = "+firstString(s["ipv4_pool_cidr"], "10.71.0.0/16"))
 	for _, dns := range stringList(s["dns_servers"]) {
@@ -455,6 +492,7 @@ func anyConnectConfig(inbound remoteAccessRuntimeInbound, dir, name string) stri
 	line(&b, "isolate-workers = "+yesNo(anyConnectWorkerIsolationSafe(commandOutput("ocserv", "--version"))))
 	line(&b, "predictable-ips = true")
 	line(&b, "use-occtl = true")
+	line(&b, "occtl-socket-file = "+anyConnectOcctlSocket(dir))
 	return b.String()
 }
 
@@ -482,6 +520,9 @@ func writeAnyConnectPAM(dir, name string) error {
 		return err
 	}
 	if err := writeFileIfChanged(filepath.Join(dir, "connect.sh"), []byte(anyConnectConnectScript(usersPath)), 0o700); err != nil {
+		return err
+	}
+	if err := writeFileIfChanged(filepath.Join(dir, "disconnect.sh"), []byte(anyConnectDisconnectScript(usersPath, filepath.Join(dir, "usage.tsv"), filepath.Join(dir, "accounting.tsv"))), 0o700); err != nil {
 		return err
 	}
 	if err := os.WriteFile("/etc/pam.d/ocserv", []byte("auth required pam_exec.so expose_authtok quiet "+script+"\naccount required pam_permit.so\n"), 0o600); err != nil {
@@ -526,6 +567,33 @@ awk -F '\t' -v u="$USERNAME" -v now="$now" '
   END { exit found ? 0 : 1 }
 ' %q
 `, usersPath)
+}
+
+func anyConnectDisconnectScript(usersPath string, usagePath string, accountingPath string) string {
+	return fmt.Sprintf(`#!/bin/sh
+USERS=%q
+USAGE=%q
+ACCOUNTING=%q
+[ -n "$ID" ] && [ -n "$USERNAME" ] || exit 0
+uid=$(awk -F '\t' -v u="$USERNAME" '$2 == u { print $1; exit }' "$USERS")
+[ -n "$uid" ] || exit 0
+total=$(( ${STATS_BYTES_IN:-0} + ${STATS_BYTES_OUT:-0} ))
+touch "$ACCOUNTING"
+(
+  flock -x 9 || exit 0
+  previous=$(awk -F '\t' -v sid="$ID" '$1 == sid { print $3; found=1; exit } END { if (!found) print 0 }' "$ACCOUNTING")
+  case "$previous" in ''|*[!0-9]*) previous=0 ;; esac
+  delta=$((total - previous))
+  if [ "$delta" -gt 0 ]; then
+    printf '%%s\t%%s\n' "$uid" "$delta" >> "$USAGE"
+  fi
+  tmp="${ACCOUNTING}.$$"
+  awk -F '\t' -v OFS='\t' -v sid="$ID" -v total="$total" '$1 == sid { $3 = total } { print }' "$ACCOUNTING" > "$tmp"
+  mv "$tmp" "$ACCOUNTING"
+  chmod 600 "$ACCOUNTING"
+) 9>"${ACCOUNTING}.lock"
+exit 0
+`, usersPath, usagePath, accountingPath)
 }
 
 func writeAnyConnectUserConfigs(dir string, users []remoteAccessRuntimeUser) error {
@@ -594,6 +662,7 @@ func (m *remoteAccessManager) stop(protocol string) error {
 		return nil
 	}
 	if protocol == "ikev2" {
+		m.ikev2Active = false
 		_ = updateManagedBlock("/etc/ipsec.conf", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", "")
 		_ = updateManagedBlock("/etc/ipsec.secrets", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", "")
 		_ = runOptional("ipsec", "reload")
@@ -613,7 +682,7 @@ func ensureIKEv2Prerequisites() error {
 	if runtime.GOOS != "linux" {
 		return nil
 	}
-	if strings.Contains(strings.ToLower(commandOutput("ipsec", "--version")), "strongswan") && commandExists("swanctl") && commandExists("sqlite3") {
+	if strings.Contains(strings.ToLower(commandOutput("ipsec", "--version")), "strongswan") && commandExists("swanctl") && commandExists("sqlite3") && ikev2MSCHAPv2PluginInstalled() {
 		return nil
 	}
 	if os.Geteuid() != 0 || !commandExists("apt-get") {
@@ -623,10 +692,33 @@ func ensureIKEv2Prerequisites() error {
 	if err := runInstallCommand([]string{"DEBIAN_FRONTEND=noninteractive"}, "apt-get", "update"); err != nil {
 		return err
 	}
-	return runInstallCommand([]string{"DEBIAN_FRONTEND=noninteractive"}, "apt-get", "install", "-y", "--no-install-recommends", "strongswan", "strongswan-starter", "strongswan-swanctl", "libcharon-extra-plugins", "libstrongswan-extra-plugins", "sqlite3", "nftables", "iptables")
+	return runInstallCommand([]string{"DEBIAN_FRONTEND=noninteractive"}, "apt-get", "install", "-y", "--no-install-recommends", "strongswan", "strongswan-starter", "strongswan-swanctl", "libcharon-extra-plugins", "libcharon-extauth-plugins", "libstrongswan-extra-plugins", "libstrongswan-standard-plugins", "sqlite3", "nftables", "iptables")
+}
+
+func ikev2MSCHAPv2PluginInstalled() bool {
+	matches, _ := filepath.Glob("/usr/lib/ipsec/plugins/libstrongswan-eap-mschapv2.so")
+	if len(matches) > 0 {
+		return true
+	}
+	matches, _ = filepath.Glob("/usr/lib/*/ipsec/plugins/libstrongswan-eap-mschapv2.so")
+	return len(matches) > 0
+}
+
+func ikev2SQLPoolSupported() bool {
+	for _, plugin := range []string{"libstrongswan-sqlite.so", "libstrongswan-attr-sql.so"} {
+		direct, _ := filepath.Glob("/usr/lib/ipsec/plugins/" + plugin)
+		arch, _ := filepath.Glob("/usr/lib/*/ipsec/plugins/" + plugin)
+		if len(direct)+len(arch) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func configureIKEv2Pool(dir string, users []remoteAccessRuntimeUser) (bool, error) {
+	if !ikev2SQLPoolSupported() {
+		return false, nil
+	}
 	database := filepath.Join(dir, "leases.db")
 	config := fmt.Sprintf("charon {\n  plugins {\n    attr-sql {\n      database = sqlite://%s\n      lease_history = yes\n    }\n  }\n}\npool {\n  database = sqlite://%s\n  load = sqlite\n}\n", database, database)
 	before, _ := os.ReadFile("/etc/strongswan.conf")
@@ -645,14 +737,15 @@ func configureIKEv2Pool(dir string, users []remoteAccessRuntimeUser) (bool, erro
 				break
 			}
 		}
-		if schema == "" || strings.HasSuffix(schema, ".gz") {
-			return false, fmt.Errorf("strongSwan SQLite pool schema was not installed")
+		raw := []byte(ikev2PoolSchema)
+		if schema != "" && !strings.HasSuffix(schema, ".gz") {
+			packaged, readErr := os.ReadFile(schema)
+			if readErr != nil {
+				return false, readErr
+			}
+			raw = packaged
 		}
 		cmd := exec.Command("sqlite3", database)
-		raw, readErr := os.ReadFile(schema)
-		if readErr != nil {
-			return false, readErr
-		}
 		cmd.Stdin = strings.NewReader(string(raw))
 		if output, runErr := cmd.CombinedOutput(); runErr != nil {
 			return false, fmt.Errorf("initialize IKEv2 address pool: %v: %s", runErr, strings.TrimSpace(string(output)))
@@ -670,15 +763,26 @@ func configureIKEv2Pool(dir string, users []remoteAccessRuntimeUser) (bool, erro
 	if !databaseCreated && string(old) == leases.String() {
 		return configChanged, nil
 	}
-	if err := writeFileIfChanged(addresses, []byte(leases.String()), 0o600); err != nil {
+	pending := addresses + ".pending"
+	if err := os.WriteFile(pending, []byte(leases.String()), 0o600); err != nil {
 		return false, err
 	}
-	args := []string{"pool", "--replace", "rebecca-ikev2", "--addresses", addresses, "--timeout", "0"}
+	args := []string{"pool", "--replace", "rebecca-ikev2", "--addresses", pending, "--timeout", "0"}
 	if output, err := exec.Command("ipsec", args...).CombinedOutput(); err != nil {
-		args[1] = "--add"
-		if retry, retryErr := exec.Command("ipsec", args...).CombinedOutput(); retryErr != nil {
-			return false, fmt.Errorf("configure IKEv2 address pool: %v: %s; add: %v: %s", err, strings.TrimSpace(string(output)), retryErr, strings.TrimSpace(string(retry)))
+		if strings.Contains(string(output), "unknown command") {
+			if sqlErr := writeIKEv2PoolSQL(database, leases.String()); sqlErr != nil {
+				return false, fmt.Errorf("configure IKEv2 address pool: %w", sqlErr)
+			}
+		} else {
+			args[1] = "--add"
+			if retry, retryErr := exec.Command("ipsec", args...).CombinedOutput(); retryErr != nil {
+				return false, fmt.Errorf("configure IKEv2 address pool: %v: %s; add: %v: %s", err, strings.TrimSpace(string(output)), retryErr, strings.TrimSpace(string(retry)))
+			}
 		}
+	}
+	_ = os.Remove(pending)
+	if err := writeFileIfChanged(addresses, []byte(leases.String()), 0o600); err != nil {
+		return false, err
 	}
 	return configChanged, nil
 }
@@ -764,7 +868,7 @@ func terminateInvalidAnyConnectUsers(dir string, users []remoteAccessRuntimeUser
 			allowed[user.Username] = struct{}{}
 		}
 	}
-	output, err := exec.Command("occtl", "--json", "--socket-file", filepath.Join(dir, "ocserv.sock"), "show", "users").Output()
+	output, err := exec.Command("occtl", "--json", "--socket-file", anyConnectOcctlSocket(dir), "show", "users").Output()
 	if err != nil {
 		return nil
 	}
@@ -780,13 +884,13 @@ func terminateInvalidAnyConnectUsers(dir string, users []remoteAccessRuntimeUser
 		if _, ok := allowed[username]; ok {
 			continue
 		}
-		_ = exec.Command("occtl", "--socket-file", filepath.Join(dir, "ocserv.sock"), "terminate", "user", username).Run()
+		_ = exec.Command("occtl", "--socket-file", anyConnectOcctlSocket(dir), "terminate", "user", username).Run()
 	}
 	return nil
 }
 
 func disconnectAnyConnectSession(dir string, session map[string]any) {
-	socketArgs := []string{"--socket-file", filepath.Join(dir, "ocserv.sock")}
+	socketArgs := []string{"--socket-file", anyConnectOcctlSocket(dir)}
 	if id := firstString(session["ID"]); id != "" {
 		if exec.Command("occtl", append(socketArgs, "disconnect", "id", id)...).Run() == nil {
 			return
@@ -860,6 +964,10 @@ func (m *remoteAccessManager) CollectUsage(protocol string) []xray.UserStat {
 			m.collectAnyConnectLive(dir, stats)
 		} else if protocol == "ikev2" {
 			m.collectIKEv2Live(dir, stats)
+			for key, value := range m.ikev2Pending {
+				stats[key] += value
+			}
+			m.ikev2Pending = nil
 		}
 		file, err := os.Open(filepath.Join(dir, "usage.tsv"))
 		if err == nil {
@@ -881,27 +989,91 @@ func (m *remoteAccessManager) CollectUsage(protocol string) []xray.UserStat {
 	return userUsageStats(totals)
 }
 
+type ikev2Child struct {
+	ID    string
+	Bytes int64
+}
+
 type ikev2Session struct {
 	ID, Username, ClientIP, AssignedIP string
 	Bytes                              int64
+	Children                           []ikev2Child
 }
 
-var ikev2SARx = regexp.MustCompile(`(?s)(?:^|[\s{])[^\s{}]+\s+\{uniqueid=([0-9]+).*?remote-id=([^\s}]+).*?remote-host=([^\s}]+).*?bytes-in=([0-9]+).*?bytes-out=([0-9]+).*?remote-ts=\[([0-9a-fA-F:.]+)/[0-9]+\]`)
+var (
+	ikev2SAStartRx   = regexp.MustCompile(`(?:^|[\s{])[^\s{}]+\s+\{uniqueid=([0-9]+)\s+version=`)
+	ikev2RemoteIDRx  = regexp.MustCompile(`remote-id=([^\s}]+)`)
+	ikev2RemoteIPRx  = regexp.MustCompile(`remote-host=([^\s}]+)`)
+	ikev2BytesInRx   = regexp.MustCompile(`bytes-in=([0-9]+)`)
+	ikev2BytesOutRx  = regexp.MustCompile(`bytes-out=([0-9]+)`)
+	ikev2RemoteTSRx  = regexp.MustCompile(`remote-ts=\[([0-9a-fA-F:.]+)/[0-9]+\]`)
+	ikev2RemoteVIPRx = regexp.MustCompile(`remote-vips=\[([0-9a-fA-F:.]+)`)
+	ikev2ChildRx     = regexp.MustCompile(`\{name=[^\s{}]+\s+uniqueid=([0-9]+)`)
+)
 
 func parseIKEv2SAs(raw string) []ikev2Session {
-	matches := ikev2SARx.FindAllStringSubmatch(raw, -1)
-	result := make([]ikev2Session, 0, len(matches))
-	for _, match := range matches {
-		rx, _ := strconv.ParseInt(match[4], 10, 64)
-		tx, _ := strconv.ParseInt(match[5], 10, 64)
-		result = append(result, ikev2Session{ID: match[1], Username: strings.Trim(match[2], "'\""), ClientIP: match[3], AssignedIP: match[6], Bytes: rx + tx})
+	starts := ikev2SAStartRx.FindAllStringSubmatchIndex(raw, -1)
+	result := make([]ikev2Session, 0, len(starts))
+	for i, loc := range starts {
+		end := len(raw)
+		if i+1 < len(starts) {
+			end = starts[i+1][0]
+		}
+		chunk := raw[loc[0]:end]
+		session := ikev2Session{ID: raw[loc[2]:loc[3]]}
+		if match := ikev2RemoteIDRx.FindStringSubmatch(chunk); match != nil {
+			session.Username = strings.Trim(match[1], "'\"")
+		}
+		if match := ikev2RemoteIPRx.FindStringSubmatch(chunk); match != nil {
+			session.ClientIP = match[1]
+		}
+		if match := ikev2RemoteTSRx.FindStringSubmatch(chunk); match != nil {
+			session.AssignedIP = match[1]
+		} else if match := ikev2RemoteVIPRx.FindStringSubmatch(chunk); match != nil {
+			session.AssignedIP = match[1]
+		}
+		childStarts := ikev2ChildRx.FindAllStringSubmatchIndex(chunk, -1)
+		for j, childLoc := range childStarts {
+			childEnd := len(chunk)
+			if j+1 < len(childStarts) {
+				childEnd = childStarts[j+1][0]
+			}
+			childChunk := chunk[childLoc[0]:childEnd]
+			child := ikev2Child{ID: chunk[childLoc[2]:childLoc[3]]}
+			if match := ikev2BytesInRx.FindStringSubmatch(childChunk); match != nil {
+				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.Bytes += value
+			}
+			if match := ikev2BytesOutRx.FindStringSubmatch(childChunk); match != nil {
+				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.Bytes += value
+			}
+			session.Children = append(session.Children, child)
+			session.Bytes += child.Bytes
+		}
+		if len(childStarts) == 0 {
+			child := ikev2Child{ID: "0"}
+			if match := ikev2BytesInRx.FindStringSubmatch(chunk); match != nil {
+				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.Bytes += value
+			}
+			if match := ikev2BytesOutRx.FindStringSubmatch(chunk); match != nil {
+				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.Bytes += value
+			}
+			session.Children = append(session.Children, child)
+			session.Bytes += child.Bytes
+		}
+		if session.Username != "" {
+			result = append(result, session)
+		}
 	}
 	return result
 }
 
 func (m *remoteAccessManager) collectIKEv2Live(dir string, stats map[string]int64) {
 	users := readRemoteAccessUsers(filepath.Join(dir, "users.tsv"))
-	if len(users) == 0 || !commandExists("swanctl") {
+	if users == nil || !commandExists("swanctl") {
 		return
 	}
 	output, err := exec.Command("swanctl", "--list-sas", "--ike", "rebecca-ikev2", "--raw", "--noblock").Output()
@@ -931,10 +1103,20 @@ func (m *remoteAccessManager) collectIKEv2Live(dir string, stats map[string]int6
 		if record.UserID == "" {
 			record.UserID, record.Base = strconv.FormatInt(user.UserID, 10), user.Used
 		}
-		if accounting && session.Bytes > record.Total {
-			stats["ikev2:"+record.UserID] += session.Bytes - record.Total
+		var counted int64
+		for _, child := range session.Children {
+			childKey := "c:" + session.ID + ":" + child.ID
+			childRecord := records[childKey]
+			if child.Bytes > childRecord.Total {
+				counted += child.Bytes - childRecord.Total
+			}
+			childRecord.UserID, childRecord.Base, childRecord.Total = record.UserID, record.Base, child.Bytes
+			records[childKey], active[childKey] = childRecord, struct{}{}
 		}
-		record.Total = session.Bytes
+		if accounting && counted > 0 {
+			stats["ikev2:"+record.UserID] += counted
+		}
+		record.Total += counted
 		records[session.ID], active[session.ID] = record, struct{}{}
 		if !remoteAccessSnapshotAvailable(user, now) {
 			_ = exec.Command("swanctl", "--terminate", "--ike-id", session.ID).Run()
@@ -955,8 +1137,10 @@ func (m *remoteAccessManager) collectIKEv2Live(dir string, stats map[string]int6
 		if _, ok := active[sessionID]; ok {
 			continue
 		}
-		uid, _ := strconv.ParseInt(record.UserID, 10, 64)
-		vpnReleaseGoSession(m.sessionsPath(), callback, vpnSessionEvent{UserID: uid, Protocol: "ikev2", InboundTag: inboundTag, SessionID: sessionID, Event: "stop"})
+		if !strings.HasPrefix(sessionID, "c:") {
+			uid, _ := strconv.ParseInt(record.UserID, 10, 64)
+			vpnReleaseGoSession(m.sessionsPath(), callback, vpnSessionEvent{UserID: uid, Protocol: "ikev2", InboundTag: inboundTag, SessionID: sessionID, Event: "stop"})
+		}
 		delete(records, sessionID)
 	}
 	writeOVAccounting(accountingPath, records)
@@ -1034,10 +1218,10 @@ func remoteAccessUserAvailable(status string, used, limit, expire, now int64) bo
 
 func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string]int64) {
 	users := readRemoteAccessUsers(filepath.Join(dir, "users.tsv"))
-	if len(users) == 0 {
+	if users == nil {
 		return
 	}
-	output, err := exec.Command("occtl", "--json", "--socket-file", filepath.Join(dir, "ocserv.sock"), "show", "users").Output()
+	output, err := exec.Command("occtl", "--json", "--socket-file", anyConnectOcctlSocket(dir), "show", "users").Output()
 	if err != nil {
 		return
 	}
@@ -1065,9 +1249,12 @@ func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string
 		username := firstString(session["Username"], session["username"])
 		user, ok := users[username]
 		if !ok {
+			if username != "" {
+				disconnectAnyConnectSession(dir, session)
+			}
 			continue
 		}
-		sessionID := firstString(session["Full session"], session["Session"], session["ID"])
+		sessionID := firstString(session["ID"], session["Full session"], session["Session"])
 		if sessionID == "" {
 			continue
 		}
@@ -1100,7 +1287,7 @@ func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string
 			}
 		}
 		if user.Limit > 0 && record.Base+record.Total >= user.Limit {
-			_ = exec.Command("occtl", "--socket-file", filepath.Join(dir, "ocserv.sock"), "terminate", "user", username).Run()
+			_ = exec.Command("occtl", "--socket-file", anyConnectOcctlSocket(dir), "terminate", "user", username).Run()
 		}
 	}
 	for sessionID, record := range records {
@@ -1160,4 +1347,68 @@ func parseHumanBytes(value string) int64 {
 		}
 	}
 	return int64(number * multiplier)
+}
+
+func ipsecYesNo(value bool) string {
+	if value {
+		return "yes"
+	}
+	return "no"
+}
+
+func allowCharonAppArmor(dir string) {
+	const profile = "/etc/apparmor.d/usr.lib.ipsec.charon"
+	if _, err := os.Stat(profile); err != nil {
+		return
+	}
+	if err := os.MkdirAll("/etc/apparmor.d/local", 0o755); err != nil {
+		return
+	}
+	if err := updateManagedBlock("/etc/apparmor.d/local/usr.lib.ipsec.charon", "# BEGIN REBECCA IKEV2", "# END REBECCA IKEV2", dir+"/** rwk,\n"+dir+"/updown.sh Ux,\n"); err != nil {
+		return
+	}
+	if parser, err := exec.LookPath("apparmor_parser"); err == nil {
+		_ = exec.Command(parser, "-r", profile).Run()
+	}
+}
+
+func anyConnectOcctlSocket(dir string) string {
+	return filepath.Join(dir, "occtl.sock")
+}
+
+func ikev2UpdownScript(usersPath string, usagePath string, accountingPath string) string {
+	return fmt.Sprintf(`#!/bin/sh
+USERS=%q
+USAGE=%q
+ACCOUNTING=%q
+case "$PLUTO_VERB" in
+  down-client*|down-host*) ;;
+  *) exit 0 ;;
+esac
+sid="${PLUTO_UNIQUEID:-}"
+[ -n "$sid" ] || exit 0
+total=$(( ${PLUTO_BYTES_IN:-0} + ${PLUTO_BYTES_OUT:-0} ))
+[ "$total" -gt 0 ] || exit 0
+peer_ip="${PLUTO_PEER_CLIENT%%%%/*}"
+uid=$(awk -F '\t' -v u="$PLUTO_PEER_ID" -v ip="$peer_ip" '($2 == u && u != "") || ($4 == ip && ip != "") { print $1; exit }' "$USERS")
+[ -n "$uid" ] || exit 0
+touch "$ACCOUNTING"
+(
+  flock -x 9 || exit 0
+  previous=$(awk -F '\t' -v prefix="c:$sid:" 'index($1, prefix) == 1 && $3 + 0 > m { m = $3 + 0 } END { print m + 0 }' "$ACCOUNTING")
+  case "$previous" in ''|*[!0-9]*) previous=0 ;; esac
+  delta=$((total - previous))
+  if [ "$delta" -gt 0 ]; then
+    printf '%%s\t%%s\n' "$uid" "$delta" >> "$USAGE"
+    tmp="${ACCOUNTING}.$$"
+    awk -F '\t' -v OFS='\t' -v prefix="c:$sid:" -v total="$total" 'index($1, prefix) == 1 { $3 = total } { print }' "$ACCOUNTING" > "$tmp"
+    if ! grep -q "^c:$sid:" "$tmp"; then
+      printf 'c:%%s:d\t%%s\t%%s\t0\t0\n' "$sid" "$uid" "$total" >> "$tmp"
+    fi
+    mv "$tmp" "$ACCOUNTING"
+    chmod 600 "$ACCOUNTING"
+  fi
+) 9>"${ACCOUNTING}.lock"
+exit 0
+`, usersPath, usagePath, accountingPath)
 }

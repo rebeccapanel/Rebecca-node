@@ -1,14 +1,12 @@
 package node
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -108,24 +106,8 @@ func (m *pptpManager) CollectUsage() []xray.UserStat {
 		inboundTag = runtimeConfig.Inbounds[0].Tag
 	}
 	stats := map[string]int64{}
-	path := filepath.Join(m.baseDir, "usage.tsv")
-	file, err := os.Open(path)
-	if err == nil {
-		defer file.Close()
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			parts := strings.Split(scanner.Text(), "\t")
-			if len(parts) < 2 {
-				continue
-			}
-			uid := strings.TrimSpace(parts[0])
-			value, _ := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-			if uid == "" || value <= 0 {
-				continue
-			}
-			stats[uid] += value
-		}
-		_ = os.WriteFile(path, nil, 0o600)
+	for key, value := range drainVPNDisconnects(m.baseDir, false) {
+		stats[key.UID] = value
 	}
 	collectPPPLiveUsage(m.baseDir, "pptp", stats)
 	out := make([]xray.UserStat, 0, len(stats))
@@ -216,13 +198,16 @@ remoteip %s
 	if err := updateManagedBlock("/etc/pptpd.conf", "# BEGIN REBECCA PPTP", "# END REBECCA PPTP", pptpdConf); err != nil {
 		return fmt.Errorf("update /etc/pptpd.conf: %w", err)
 	}
+	if err := disablePPTPDLogwtmp("/etc/pptpd.conf"); err != nil {
+		return fmt.Errorf("update /etc/pptpd.conf: %w", err)
+	}
 	if err := updateManagedBlock("/etc/ppp/chap-secrets", "# BEGIN REBECCA PPTP USERS", "# END REBECCA PPTP USERS", pptpChapSecrets(inbound.Users)); err != nil {
 		return err
 	}
 	if err := os.MkdirAll("/etc/ppp/ip-up.d", 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile("/etc/ppp/ip-up.d/rebecca-pptp-sessions", []byte(strings.ReplaceAll(l2tpIPUpScript(filepath.Join(m.baseDir, "users.tsv"), filepath.Join(m.baseDir, "usage.tsv"), filepath.Join(m.baseDir, "sessions.tsv"), vpnSessionCallbackPath(m.baseDir), vpnSessionsPath(m.baseDir), inbound.Tag), "l2tp", "pptp")), 0o700); err != nil {
+	if err := os.WriteFile("/etc/ppp/ip-up.d/rebecca-pptp-sessions", []byte(pptpifyPPPScript(l2tpIPUpScript(filepath.Join(m.baseDir, "users.tsv"), filepath.Join(m.baseDir, "usage.tsv"), filepath.Join(m.baseDir, "sessions.tsv"), vpnSessionCallbackPath(m.baseDir), vpnSessionsPath(m.baseDir), inbound.Tag))), 0o700); err != nil {
 		return fmt.Errorf("write /etc/ppp/ip-up.d/rebecca-pptp-sessions: %w", err)
 	}
 	if err := os.MkdirAll("/etc/ppp/ip-down.d", 0o755); err != nil {
@@ -354,7 +339,12 @@ func (m *pptpManager) disconnectStaleSessions(users []vpnRuntimeUser) {
 }
 
 func pptpIPDownScript(usersPath string, usagePath string, accountingPath string, sessionsPath string) string {
-	return strings.ReplaceAll(l2tpIPDownScript(usersPath, usagePath, accountingPath, sessionsPath, vpnSessionCallbackPath(filepath.Dir(usersPath)), vpnSessionsPath(filepath.Dir(usersPath)), "pptp"), "l2tp", "pptp")
+	return pptpifyPPPScript(l2tpIPDownScript(usersPath, usagePath, accountingPath, sessionsPath, vpnSessionCallbackPath(filepath.Dir(usersPath)), vpnSessionsPath(filepath.Dir(usersPath)), "pptp"))
+}
+
+func pptpifyPPPScript(script string) string {
+	script = strings.ReplaceAll(script, `"$rb_is_pptp" = "0"`, `"$rb_is_pptp" = "1"`)
+	return strings.ReplaceAll(script, "l2tp", "pptp")
 }
 
 func ensurePPTPPrerequisites() error {
@@ -435,9 +425,12 @@ curl -fsSL -o bcrelay.deb https://deb.debian.org/debian/pool/main/p/pptpd/bcrela
 curl -fsSL -o pptpd.deb https://deb.debian.org/debian/pool/main/p/pptpd/pptpd_1.5.0-1+b2_amd64.deb
 echo "c33700203fcd2adc0e153fcfb2d2a14ae0a74ac141fb4dd44691b821abe893c2  bcrelay.deb" | sha256sum -c -
 echo "a270fe57f4212b414f0c02e365cd568ac27701c0e9dea5f6294af432d474d601  pptpd.deb" | sha256sum -c -
+dpkg-deb -R pptpd.deb pptpd-root
+sed -i -E 's/ppp \(>= [^)]*\)/ppp/' pptpd-root/DEBIAN/control
+dpkg-deb -b pptpd-root pptpd-relaxed.deb
 dpkg --force-confdef --force-confold -i bcrelay.deb || dpkg --force-confdef --force-confold --force-depends -i bcrelay.deb
-dpkg --force-confdef --force-confold -i pptpd.deb || dpkg --force-confdef --force-confold --force-depends -i pptpd.deb
-dpkg --force-confdef --force-confold --force-depends --configure bcrelay pptpd
+dpkg --force-confdef --force-confold -i pptpd-relaxed.deb || dpkg --force-confdef --force-confold --force-depends -i pptpd-relaxed.deb
+dpkg --force-confdef --force-confold --force-depends --configure bcrelay pptpd || true
 `
 	return runInstallCommand(nil, "sh", "-c", script)
 }
@@ -451,7 +444,7 @@ func loadPPTPKernelModules() error {
 			return fmt.Errorf("load kernel module %s: %v: %s", module, err, strings.TrimSpace(string(output)))
 		}
 	}
-	for _, module := range []string{"nf_conntrack_pptp", "ip_gre", "nf_tproxy_ipv4"} {
+	for _, module := range []string{"pptp", "nf_conntrack_pptp", "ip_gre", "nf_tproxy_ipv4"} {
 		_ = exec.Command("modprobe", module).Run()
 	}
 	return nil
@@ -485,4 +478,23 @@ func pptpSystemConfigSnapshot() string {
 
 func pptpServiceRunning() bool {
 	return exec.Command("pgrep", "-x", "pptpd").Run() == nil
+}
+
+func disablePPTPDLogwtmp(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(raw), "\n")
+	changed := false
+	for i, text := range lines {
+		if strings.TrimSpace(text) == "logwtmp" {
+			lines[i] = "#logwtmp"
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
 }
