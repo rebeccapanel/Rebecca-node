@@ -114,25 +114,36 @@ func (m *l2tpManager) currentRuntime() *l2tpRuntime {
 }
 
 func (m *l2tpManager) CollectUsage() []xray.UserStat {
+	users, _ := m.CollectUsageWithInbounds()
+	return users
+}
+
+func (m *l2tpManager) CollectUsageWithInbounds() ([]xray.UserStat, []xray.InboundStat) {
 	if m == nil {
-		return nil
+		return nil, nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	inboundTag := ""
+	var inbound l2tpRuntimeInbound
+	hasInbound := false
 	if runtimeConfig := m.currentRuntime(); runtimeConfig != nil && len(runtimeConfig.Inbounds) > 0 {
-		inboundTag = runtimeConfig.Inbounds[0].Tag
+		inbound = runtimeConfig.Inbounds[0]
+		hasInbound = true
 	}
 	stats := map[string]int64{}
 	for key, value := range drainVPNDisconnects(m.baseDir, false) {
 		stats[key.UID] = value
 	}
-	collectPPPLiveUsage(m.baseDir, "l2tp", stats)
+	up, down := collectPPPLiveUsage(m.baseDir, "l2tp", stats)
 	out := make([]xray.UserStat, 0, len(stats))
 	for uid, value := range stats {
-		out = append(out, xray.UserStat{UID: uid, Value: value, InboundTag: inboundTag})
+		out = append(out, xray.UserStat{UID: uid, Value: value, InboundTag: inbound.Tag})
 	}
-	return out
+	inboundTotals := map[string]xray.InboundStat{}
+	if hasInbound && !vpnInboundUsesTProxy(inbound.TunnelPort, inbound.Settings) {
+		addInboundUsage(inboundTotals, inbound.Tag, up, down)
+	}
+	return out, inboundUsageStats(inboundTotals)
 }
 
 func (m *l2tpManager) writeInbound(inbound l2tpRuntimeInbound, callback *vpnSessionCallback) error {
@@ -566,7 +577,7 @@ type pppSessionSnapshot struct {
 	PID      string
 }
 
-func collectPPPLiveUsage(baseDir string, protocol string, stats map[string]int64, terminators ...func(pppSessionSnapshot)) {
+func collectPPPLiveUsage(baseDir string, protocol string, stats map[string]int64, terminators ...func(pppSessionSnapshot)) (int64, int64) {
 	terminate := func(session pppSessionSnapshot) {
 		killL2TPProcess(session.PID)
 		deleteL2TPInterface(session.IFName)
@@ -576,12 +587,13 @@ func collectPPPLiveUsage(baseDir string, protocol string, stats map[string]int64
 	}
 	users := readPPPUsers(filepath.Join(baseDir, "users.tsv"))
 	if users == nil {
-		return
+		return 0, 0
 	}
 	sessions := readPPPSessions(filepath.Join(baseDir, "sessions.tsv"))
 	if len(sessions) == 0 {
-		return
+		return 0, 0
 	}
+	var upTotal, downTotal int64
 	accountingPath := filepath.Join(baseDir, "accounting.tsv")
 	_ = withVPNFileLock(accountingPath+".lock", func() {
 		records := readOVAccounting(accountingPath)
@@ -592,25 +604,28 @@ func collectPPPLiveUsage(baseDir string, protocol string, stats map[string]int64
 				terminate(session)
 				continue
 			}
-			total, ok := pppInterfaceBytes(session.IFName)
+			rx, tx, ok := pppInterfaceDirections(session.IFName)
+			total := addUsageCounter(rx, tx)
 			if !ok || total <= 0 {
 				continue
 			}
 			sessionID := pppSessionID(protocol, session.PID, session.IFName, session.Username)
 			active[sessionID] = struct{}{}
-			record := records[sessionID]
+			record, existed := records[sessionID]
 			if record.UserID == "" {
 				record.UserID = user.UserID
 			}
 			if record.Base <= 0 {
 				record.Base = user.UsedTraffic
 			}
-			if total > record.Total {
-				stats[protocol+":"+user.UserID] += total - record.Total
+			upDelta, downDelta, nextRecord := advanceMonotonicAccountingRecord(record, existed, rx, tx)
+			if delta := addUsageCounter(upDelta, downDelta); delta > 0 {
+				stats[protocol+":"+user.UserID] += delta
+				upTotal = addUsageCounter(upTotal, upDelta)
+				downTotal = addUsageCounter(downTotal, downDelta)
 			}
-			record.Total = total
-			records[sessionID] = record
-			if user.DataLimit > 0 && record.Base+total >= user.DataLimit {
+			records[sessionID] = nextRecord
+			if user.DataLimit > 0 && nextRecord.Base+nextRecord.Total >= user.DataLimit {
 				terminate(session)
 			}
 		}
@@ -623,6 +638,7 @@ func collectPPPLiveUsage(baseDir string, protocol string, stats map[string]int64
 		}
 		writeOVAccounting(accountingPath, records)
 	})
+	return upTotal, downTotal
 }
 
 func readPPPUsers(path string) map[string]pppUserSnapshot {
@@ -671,12 +687,17 @@ func readPPPSessions(path string) []pppSessionSnapshot {
 }
 
 func pppInterfaceBytes(ifname string) (int64, bool) {
+	rx, tx, ok := pppInterfaceDirections(ifname)
+	return addUsageCounter(rx, tx), ok
+}
+
+func pppInterfaceDirections(ifname string) (int64, int64, bool) {
 	if ifname == "" || strings.ContainsAny(ifname, "/ \t\r\n") {
-		return 0, false
+		return 0, 0, false
 	}
 	rx, ok1 := readInt64File(filepath.Join(pppNetStatRoot, ifname, "statistics", "rx_bytes"))
 	tx, ok2 := readInt64File(filepath.Join(pppNetStatRoot, ifname, "statistics", "tx_bytes"))
-	return rx + tx, ok1 || ok2
+	return rx, tx, ok1 || ok2
 }
 
 func readInt64File(path string) (int64, bool) {

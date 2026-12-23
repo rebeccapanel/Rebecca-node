@@ -11,8 +11,9 @@ import (
 const ipAccountingMarker = "ipacct.on"
 
 type ipAccountingState struct {
-	Last  map[string]int64  `json:"last"`
-	Owner map[string]string `json:"owner"`
+	Last     map[string]int64               `json:"last"`
+	LastDirs map[string]directionalCounters `json:"last_dirs,omitempty"`
+	Owner    map[string]string              `json:"owner"`
 }
 
 func ipAccountingTable(name string) string {
@@ -46,21 +47,44 @@ func ipAccountingScript(table, iface string) string {
 }
 
 func ensureIPAccounting(table, iface string) bool {
-	_ = exec.Command("ip", "link", "set", "dev", iface, "gso_max_size", "1500", "gso_max_segs", "1").Run()
-	return ensureIPAccountingScript(table, ipAccountingScript(table, iface))
+	return ensureIPAccountingState(table, iface, "")
 }
 
-func ensureIPAccountingScript(table, script string) bool {
+func ensureIPAccountingState(table, iface, statePath string) bool {
+	_ = exec.Command("ip", "link", "set", "dev", iface, "gso_max_size", "1500", "gso_max_segs", "1").Run()
+	return ensureIPAccountingScript(table, iface, statePath, ipAccountingScript(table, iface))
+}
+
+func ipAccountingTableMatchesIface(listing, iface string) bool {
+	if iface == "" {
+		return true
+	}
+	return strings.Contains(listing, `iifname "`+iface+`"`) && strings.Contains(listing, `oifname "`+iface+`"`)
+}
+
+func ensureIPAccountingScript(table, iface, statePath, script string) bool {
 	nft, err := exec.LookPath("nft")
 	if err != nil {
 		return false
 	}
-	if exec.Command(nft, "list", "table", "inet", table).Run() == nil {
-		return true
+	if output, err := exec.Command(nft, "list", "table", "inet", table).Output(); err == nil {
+		if ipAccountingTableMatchesIface(string(output), iface) {
+			return true
+		}
+		_ = exec.Command(nft, "delete", "table", "inet", table).Run()
+		if statePath != "" {
+			_ = os.Remove(statePath)
+		}
 	}
 	command := exec.Command(nft, "-f", "-")
 	command.Stdin = strings.NewReader(script)
-	return command.Run() == nil
+	if command.Run() != nil {
+		return false
+	}
+	if statePath != "" {
+		_ = os.Remove(statePath)
+	}
+	return true
 }
 
 func removeIPAccounting(table string) {
@@ -69,7 +93,26 @@ func removeIPAccounting(table string) {
 	}
 }
 
+func removeIPAccountingState(table, statePath string) {
+	removeIPAccounting(table)
+	if statePath != "" {
+		_ = os.Remove(statePath)
+	}
+}
+
 func readIPAccounting(table string) (map[string]int64, bool) {
+	dirs, ok := readIPAccountingDirections(table)
+	if !ok {
+		return nil, false
+	}
+	totals := make(map[string]int64, len(dirs))
+	for ip, counters := range dirs {
+		totals[ip] = addUsageCounter(counters.Up, counters.Down)
+	}
+	return totals, true
+}
+
+func readIPAccountingDirections(table string) (map[string]directionalCounters, bool) {
 	nft, err := exec.LookPath("nft")
 	if err != nil {
 		return nil, false
@@ -78,9 +121,14 @@ func readIPAccounting(table string) (map[string]int64, bool) {
 	if err != nil {
 		return nil, false
 	}
+	return parseIPAccountingJSON(output)
+}
+
+func parseIPAccountingJSON(output []byte) (map[string]directionalCounters, bool) {
 	var payload struct {
 		Nftables []struct {
 			Set *struct {
+				Name string            `json:"name"`
 				Elem []json.RawMessage `json:"elem"`
 			} `json:"set"`
 		} `json:"nftables"`
@@ -88,9 +136,13 @@ func readIPAccounting(table string) (map[string]int64, bool) {
 	if json.Unmarshal(output, &payload) != nil {
 		return nil, false
 	}
-	totals := map[string]int64{}
+	totals := map[string]directionalCounters{}
 	for _, item := range payload.Nftables {
 		if item.Set == nil {
+			continue
+		}
+		setName := strings.ToLower(strings.TrimSpace(item.Set.Name))
+		if setName != "up" && setName != "down" {
 			continue
 		}
 		for _, raw := range item.Set.Elem {
@@ -105,48 +157,83 @@ func readIPAccounting(table string) (map[string]int64, bool) {
 			if json.Unmarshal(raw, &wrapped) != nil || wrapped.Elem.Val == "" {
 				continue
 			}
-			totals[wrapped.Elem.Val] += wrapped.Elem.Counter.Bytes
+			counters := totals[wrapped.Elem.Val]
+			switch setName {
+			case "up":
+				counters.Up = addUsageCounter(counters.Up, wrapped.Elem.Counter.Bytes)
+			case "down":
+				counters.Down = addUsageCounter(counters.Down, wrapped.Elem.Counter.Bytes)
+			}
+			totals[wrapped.Elem.Val] = counters
 		}
 	}
 	return totals, true
 }
 
 func collectIPAccounting(statePath, table string, owners map[string]string) (map[string]int64, bool) {
-	current, ok := readIPAccounting(table)
+	dirs, ok := collectIPAccountingDirections(statePath, table, owners)
 	if !ok {
 		return nil, false
 	}
-	state := ipAccountingState{Last: map[string]int64{}, Owner: map[string]string{}}
+	deltas := make(map[string]int64, len(dirs))
+	for owner, counters := range dirs {
+		if total := addUsageCounter(counters.Up, counters.Down); total > 0 {
+			deltas[owner] = total
+		}
+	}
+	return deltas, true
+}
+
+func collectIPAccountingDirections(statePath, table string, owners map[string]string) (map[string]directionalCounters, bool) {
+	current, ok := readIPAccountingDirections(table)
+	if !ok {
+		return nil, false
+	}
+	return collectIPAccountingFromSnapshot(statePath, current, owners), true
+}
+
+func collectIPAccountingFromSnapshot(statePath string, current map[string]directionalCounters, owners map[string]string) map[string]directionalCounters {
+	state := ipAccountingState{
+		Last:     map[string]int64{},
+		LastDirs: map[string]directionalCounters{},
+		Owner:    map[string]string{},
+	}
 	if raw, err := os.ReadFile(statePath); err == nil {
 		_ = json.Unmarshal(raw, &state)
 	}
 	if state.Last == nil {
 		state.Last = map[string]int64{}
 	}
+	if state.LastDirs == nil {
+		state.LastDirs = map[string]directionalCounters{}
+	}
 	if state.Owner == nil {
 		state.Owner = map[string]string{}
 	}
-	deltas := map[string]int64{}
-	for ip, total := range current {
-		previous := state.Last[ip]
-		if total < previous {
-			previous = 0
-		}
+	deltas := map[string]directionalCounters{}
+	for ip, counters := range current {
 		owner := owners[ip]
 		if owner == "" {
 			owner = state.Owner[ip]
 		} else {
 			state.Owner[ip] = owner
 		}
-		if delta := total - previous; delta > 0 && owner != "" {
-			deltas[owner] += delta
+		prevDir, hasPrevDir := state.LastDirs[ip]
+		prevLegacy, hasLegacy := state.Last[ip]
+		upDelta, downDelta := diffDirectionalCounters(counters.Up, counters.Down, prevDir, hasPrevDir, prevLegacy, hasLegacy)
+		if owner != "" && (upDelta > 0 || downDelta > 0) {
+			item := deltas[owner]
+			item.Up = addUsageCounter(item.Up, upDelta)
+			item.Down = addUsageCounter(item.Down, downDelta)
+			deltas[owner] = item
 		}
-		state.Last[ip] = total
+		state.Last[ip] = addUsageCounter(counters.Up, counters.Down)
+		state.LastDirs[ip] = counters
 	}
 	if raw, err := json.Marshal(state); err == nil {
 		_ = writeFileAtomic(statePath, raw, 0o600)
 	}
-	return deltas, true
+	return deltas
 }
 
 func ipv4Field(parts []string) string {

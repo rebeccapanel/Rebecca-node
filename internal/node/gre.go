@@ -58,9 +58,22 @@ func (m *extraVPNManager) applyGRELocked(inbounds []extraRuntimeInbound, callbac
 	if raw, err := os.ReadFile(statePath); err == nil {
 		_ = json.Unmarshal(raw, &previous)
 	}
-	for _, inbound := range filterExtraVPNInbounds(runtimeInbounds(m.runtime), "gre") {
-		_ = removeExtraVPNNetworking("gre_" + safeName(inbound.Tag))
+	nextDirect := map[string]struct{}{}
+	for _, inbound := range inbounds {
+		if !vpnInboundUsesTProxy(inbound.TunnelPort, inbound.Settings) {
+			nextDirect[safeName(inbound.Tag)] = struct{}{}
+		}
 	}
+	for _, inbound := range filterExtraVPNInbounds(runtimeInbounds(m.runtime), "gre") {
+		name := safeName(inbound.Tag)
+		_ = removeExtraVPNNetworking("gre_" + name)
+		if _, keepAcct := nextDirect[name]; !keepAcct {
+			acctDir := filepath.Join(m.baseDir, "gre", name)
+			removeIPAccountingState(ipAccountingTable("gre_"+name), filepath.Join(acctDir, "ipacct.json"))
+			_ = os.Remove(acctDir)
+		}
+	}
+	m.cleanupStaleGREAccountingLocked(nextDirect)
 	if len(inbounds) == 0 {
 		m.greLearner.SetPeers(nil)
 		for _, iface := range previous {
@@ -119,11 +132,21 @@ func (m *extraVPNManager) applyGRELocked(inbounds []extraRuntimeInbound, callbac
 			}
 			converted := remoteAccessRuntimeInbound{Tag: inbound.Tag, TunnelTag: inbound.TunnelTag, Port: 47, TunnelPort: inbound.TunnelPort, Settings: inbound.Settings}
 			networkIface := ""
-			if inbound.TunnelPort <= 0 || !boolValue(inbound.Settings["tproxy_enabled"], true) {
+			if !vpnInboundUsesTProxy(inbound.TunnelPort, inbound.Settings) {
 				networkIface = iface
 			}
-			if err := applyRemoteAccessNetworking("gre_"+safeName(inbound.Tag), networkIface, converted); err != nil {
+			name := safeName(inbound.Tag)
+			if err := applyRemoteAccessNetworking("gre_"+name, networkIface, converted); err != nil {
 				return err
+			}
+			acctDir := filepath.Join(m.baseDir, "gre", name)
+			acctStatePath := filepath.Join(acctDir, "ipacct.json")
+			if networkIface != "" {
+				_ = os.MkdirAll(acctDir, 0o700)
+				_ = ensureIPAccountingState(ipAccountingTable("gre_"+name), iface, acctStatePath)
+			} else {
+				removeIPAccountingState(ipAccountingTable("gre_"+name), acctStatePath)
+				_ = os.Remove(acctDir)
 			}
 			for _, user := range inbound.Users {
 				if !extraVPNUserActive(user) {
@@ -161,6 +184,24 @@ func runtimeInbounds(runtimeConfig *extraRuntime) []extraRuntimeInbound {
 		return nil
 	}
 	return runtimeConfig.Inbounds
+}
+
+func (m *extraVPNManager) cleanupStaleGREAccountingLocked(keptDirect map[string]struct{}) {
+	entries, err := os.ReadDir(filepath.Join(m.baseDir, "gre"))
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if _, ok := keptDirect[entry.Name()]; ok {
+			continue
+		}
+		acctDir := filepath.Join(m.baseDir, "gre", entry.Name())
+		removeIPAccountingState(ipAccountingTable("gre_"+entry.Name()), filepath.Join(acctDir, "ipacct.json"))
+		_ = os.Remove(acctDir)
+	}
 }
 
 func ensureGREPrerequisites() error {
@@ -377,7 +418,61 @@ func parseGREPair(packet []byte) (outer, inner string, ok bool) {
 	return net.IP(packet[12:16]).String(), net.IP(gre[offset+12 : offset+16]).String(), true
 }
 
-func (m *extraVPNManager) collectGREUsageLocked() []xray.UserStat { return nil }
+const (
+	greOwnerSelf  = "self"
+	greOwnerOther = "other"
+)
+
+func (m *extraVPNManager) collectGREUsageLocked() ([]xray.UserStat, []xray.InboundStat) {
+	if m.runtime == nil {
+		return nil, nil
+	}
+	inboundTotals := map[string]xray.InboundStat{}
+	for _, inbound := range filterExtraVPNInbounds(m.runtime.Inbounds, "gre") {
+		if vpnInboundUsesTProxy(inbound.TunnelPort, inbound.Settings) {
+			continue
+		}
+		dir := filepath.Join(m.baseDir, "gre", safeName(inbound.Tag))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			continue
+		}
+		current, ok := readIPAccountingDirections(ipAccountingTable("gre_" + safeName(inbound.Tag)))
+		if !ok {
+			continue
+		}
+		collectGREInboundFromSnapshot(filepath.Join(dir, "ipacct.json"), inbound, current, inboundTotals)
+	}
+	return nil, inboundUsageStats(inboundTotals)
+}
+
+func greInboundOwners(inbound extraRuntimeInbound) map[string]string {
+	owners := map[string]string{}
+	for _, user := range inbound.Users {
+		addresses := user.IPv4Addresses
+		if len(addresses) == 0 && user.IPv4Address != "" {
+			addresses = []string{user.IPv4Address}
+		}
+		for _, address := range addresses {
+			if inner := wgPeerAddressHost(address); inner != "" {
+				owners[inner] = greOwnerSelf
+			}
+		}
+	}
+	return owners
+}
+
+func collectGREInboundFromSnapshot(statePath string, inbound extraRuntimeInbound, current map[string]directionalCounters, inboundTotals map[string]xray.InboundStat) {
+	owners := greInboundOwners(inbound)
+	for ip := range current {
+		if _, ok := owners[ip]; !ok {
+			owners[ip] = greOwnerOther
+		}
+	}
+	deltas := collectIPAccountingFromSnapshot(statePath, current, owners)
+	if delta, ok := deltas[greOwnerSelf]; ok {
+		addInboundUsage(inboundTotals, inbound.Tag, delta.Up, delta.Down)
+	}
+}
 
 func runningGREInbounds(runtimeConfig *extraRuntime) int {
 	if runtimeConfig == nil {

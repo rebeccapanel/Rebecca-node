@@ -120,7 +120,7 @@ func (m *extraVPNManager) startSSTPLocked(inbound extraRuntimeInbound, callback 
 		return err
 	}
 	if existing, running := m.sstpProcesses[inbound.Tag]; running {
-		if processExists(existing.pid) && bytes.Equal(oldConf, []byte(config)) && bytes.Equal(oldCert, []byte(cert)) && bytes.Equal(oldKey, []byte(key)) {
+		if existing.running() && bytes.Equal(oldConf, []byte(config)) && bytes.Equal(oldCert, []byte(cert)) && bytes.Equal(oldKey, []byte(key)) {
 			_ = exec.Command(filepath.Join(accelRoot, "bin", "accel-cmd"), "-p", strconv.Itoa(cliPort), "reload").Run()
 			return nil
 		}
@@ -138,8 +138,13 @@ func (m *extraVPNManager) startSSTPLocked(inbound extraRuntimeInbound, callback 
 		_ = logFile.Close()
 		return err
 	}
-	m.sstpProcesses[inbound.Tag] = managedProcess{pid: command.Process.Pid}
-	go func() { _ = command.Wait(); _ = logFile.Close() }()
+	done := make(chan struct{})
+	m.sstpProcesses[inbound.Tag] = managedProcess{pid: command.Process.Pid, done: done}
+	go func() {
+		_ = command.Wait()
+		close(done)
+		_ = logFile.Close()
+	}()
 	return nil
 }
 
@@ -254,16 +259,57 @@ func stringListSetting(settings map[string]any, key string) []string {
 }
 
 func stopManagedProcess(process managedProcess) {
-	if process.pid <= 0 {
+	if process.pid <= 0 || process.exited() {
 		return
 	}
-	if target, err := os.FindProcess(process.pid); err == nil {
-		_ = target.Signal(os.Interrupt)
-		time.Sleep(100 * time.Millisecond)
-		if processExists(process.pid) {
-			_ = target.Kill()
+	target, err := os.FindProcess(process.pid)
+	if err != nil {
+		return
+	}
+	_ = target.Signal(syscall.SIGTERM)
+	if waitManagedProcess(process, 2*time.Second) || process.exited() {
+		return
+	}
+	_ = target.Kill()
+	_ = waitManagedProcess(process, time.Second)
+}
+
+func waitManagedProcess(process managedProcess, timeout time.Duration) bool {
+	if process.done != nil {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-process.done:
+			return true
+		case <-timer.C:
+			return false
 		}
 	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if !managedProcessAlive(process.pid) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func managedProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat")); err == nil {
+		if idx := strings.LastIndexByte(string(raw), ')'); idx >= 0 && idx+2 < len(raw) {
+			fields := strings.Fields(string(raw[idx+1:]))
+			if len(fields) > 0 && fields[0] == "Z" {
+				return false
+			}
+		}
+	}
+	return processExists(pid)
 }
 
 func extraVPNUserActive(user extraRuntimeUser) bool {
@@ -336,11 +382,12 @@ vpn_release "$uid" sstp %q "$session" "$assigned" "$client_ip"
 `, filepath.Join(dir, "users.tsv"), filepath.Join(dir, "usage.tsv"), filepath.Join(dir, "accounting.tsv"), filepath.Join(dir, "sessions.tsv"), vpnSessionShell(vpnSessionCallbackPath(dir), sessionsPath), safeName(inboundTag))
 }
 
-func (m *extraVPNManager) collectSSTPUsageLocked() []xray.UserStat {
+func (m *extraVPNManager) collectSSTPUsageLocked() ([]xray.UserStat, []xray.InboundStat) {
 	if m.runtime == nil {
-		return nil
+		return nil, nil
 	}
 	totals := map[userUsageKey]int64{}
+	inboundTotals := map[string]xray.InboundStat{}
 	for _, inbound := range filterExtraVPNInbounds(m.runtime.Inbounds, "sstp") {
 		dir := filepath.Join(m.baseDir, "sstp", safeName(inbound.Tag))
 		stats := map[string]int64{}
@@ -348,7 +395,7 @@ func (m *extraVPNManager) collectSSTPUsageLocked() []xray.UserStat {
 			stats[key.UID] = value
 		}
 		cliPort := deterministicPort("sstp-cli:"+inbound.Tag, 22000, 39999)
-		collectPPPLiveUsage(dir, "sstp", stats, func(session pppSessionSnapshot) {
+		up, down := collectPPPLiveUsage(dir, "sstp", stats, func(session pppSessionSnapshot) {
 			if session.IFName != "" {
 				_ = exec.Command(filepath.Join(accelRoot, "bin", "accel-cmd"), "-p", strconv.Itoa(cliPort), "terminate", "if", session.IFName, "hard").Run()
 			}
@@ -356,6 +403,9 @@ func (m *extraVPNManager) collectSSTPUsageLocked() []xray.UserStat {
 		for uid, value := range stats {
 			addUserUsage(totals, uid, inbound.Tag, value)
 		}
+		if !vpnInboundUsesTProxy(inbound.TunnelPort, inbound.Settings) {
+			addInboundUsage(inboundTotals, inbound.Tag, up, down)
+		}
 	}
-	return userUsageStats(totals)
+	return userUsageStats(totals), inboundUsageStats(inboundTotals)
 }

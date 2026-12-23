@@ -10,30 +10,53 @@ import (
 )
 
 type extraVPNManager struct {
-	baseDir       string
-	installMode   string
-	updateChannel func() string
-	mu            sync.Mutex
-	runtime       *extraRuntime
-	sstpProcesses map[string]managedProcess
-	awgProcesses  map[string]managedProcess
+	baseDir         string
+	installMode     string
+	updateChannel   func() string
+	mu              sync.Mutex
+	runtime         *extraRuntime
+	sstpProcesses   map[string]managedProcess
+	awgProcesses    map[string]managedProcess
 	awgFingerprints map[string]string
-	greLearner    *greLearner
+	greLearner      *greLearner
 }
 
 type managedProcess struct {
-	pid int
+	pid  int
+	done <-chan struct{}
+}
+
+func (p managedProcess) exited() bool {
+	if p.done == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p managedProcess) running() bool {
+	if p.pid <= 0 {
+		return false
+	}
+	if p.done != nil {
+		return !p.exited()
+	}
+	return processExists(p.pid)
 }
 
 func newExtraVPNManager(dataDir, installMode string, updateChannel func() string) *extraVPNManager {
 	return &extraVPNManager{
-		baseDir:       filepath.Join(dataDir, "extra-vpn"),
-		installMode:   strings.ToLower(strings.TrimSpace(installMode)),
-		updateChannel: updateChannel,
-		sstpProcesses: map[string]managedProcess{},
-		awgProcesses:  map[string]managedProcess{},
+		baseDir:         filepath.Join(dataDir, "extra-vpn"),
+		installMode:     strings.ToLower(strings.TrimSpace(installMode)),
+		updateChannel:   updateChannel,
+		sstpProcesses:   map[string]managedProcess{},
+		awgProcesses:    map[string]managedProcess{},
 		awgFingerprints: map[string]string{},
-		greLearner:    newGRELearner(),
+		greLearner:      newGRELearner(),
 	}
 }
 
@@ -52,10 +75,13 @@ func (m *extraVPNManager) State(protocol string) (configured, running int) {
 	}
 	processes := mapForProtocol(m, protocol)
 	for tag, process := range processes {
-		if processExists(process.pid) {
+		if process.running() {
 			running++
 		} else {
 			delete(processes, tag)
+			if strings.EqualFold(protocol, "amneziawg") {
+				delete(m.awgFingerprints, tag)
+			}
 		}
 	}
 	if protocol == "gre" {
@@ -75,8 +101,13 @@ func mapForProtocol(m *extraVPNManager, protocol string) map[string]managedProce
 }
 
 func (m *extraVPNManager) CollectUsage() []xray.UserStat {
+	users, _ := m.CollectUsageWithInbounds()
+	return users
+}
+
+func (m *extraVPNManager) CollectUsageWithInbounds() ([]xray.UserStat, []xray.InboundStat) {
 	if m == nil {
-		return nil
+		return nil, nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

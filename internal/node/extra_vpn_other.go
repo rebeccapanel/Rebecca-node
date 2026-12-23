@@ -26,5 +26,6 @@ func (m *extraVPNManager) Apply(runtimeConfig *extraRuntime) error {
 	return nil
 }
 
-func (m *extraVPNManager) collectUsageLocked() []xray.UserStat { return nil }
-func runningGREInbounds(*extraRuntime) int                     { return 0 }
+func (m *extraVPNManager) Stop()                                                     {}
+func (m *extraVPNManager) collectUsageLocked() ([]xray.UserStat, []xray.InboundStat) { return nil, nil }
+func runningGREInbounds(*extraRuntime) int                                           { return 0 }

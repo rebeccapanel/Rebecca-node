@@ -136,37 +136,53 @@ func New(settings appconfig.Settings) (*Server, error) {
 	return server, nil
 }
 
-func (s *Server) collectVPNUsage() []xray.UserStat {
+func (s *Server) collectVPNUsage() ([]xray.UserStat, []xray.InboundStat) {
 	var users []xray.UserStat
-	if stats := s.ov.CollectUsage(); len(stats) > 0 {
-		users = append(users, stats...)
+	inboundTotals := map[string]xray.InboundStat{}
+	addInbounds := func(items []xray.InboundStat) {
+		for _, item := range items {
+			addInboundUsage(inboundTotals, item.Tag, item.Up, item.Down)
+		}
 	}
-	if stats := s.l2tp.CollectUsage(); len(stats) > 0 {
+	if stats, inbounds := s.ov.CollectUsageWithInbounds(); len(stats) > 0 || len(inbounds) > 0 {
 		users = append(users, stats...)
+		addInbounds(inbounds)
 	}
-	if stats := s.pptp.CollectUsage(); len(stats) > 0 {
+	if stats, inbounds := s.l2tp.CollectUsageWithInbounds(); len(stats) > 0 || len(inbounds) > 0 {
 		users = append(users, stats...)
+		addInbounds(inbounds)
 	}
-	if stats := s.wg.CollectUsage(); len(stats) > 0 {
+	if stats, inbounds := s.pptp.CollectUsageWithInbounds(); len(stats) > 0 || len(inbounds) > 0 {
 		users = append(users, stats...)
+		addInbounds(inbounds)
 	}
-	if stats := s.remoteAccess.CollectUsage("ikev2"); len(stats) > 0 {
+	if stats, inbounds := s.wg.CollectUsageWithInbounds(); len(stats) > 0 || len(inbounds) > 0 {
 		users = append(users, stats...)
+		addInbounds(inbounds)
 	}
-	if stats := s.remoteAccess.CollectUsage("anyconnect"); len(stats) > 0 {
+	if stats, inbounds := s.remoteAccess.CollectUsageWithInbounds("ikev2"); len(stats) > 0 || len(inbounds) > 0 {
 		users = append(users, stats...)
+		addInbounds(inbounds)
+	}
+	if stats, inbounds := s.remoteAccess.CollectUsageWithInbounds("anyconnect"); len(stats) > 0 || len(inbounds) > 0 {
+		users = append(users, stats...)
+		addInbounds(inbounds)
 	}
 	if s.sshProxy != nil {
 		if stats := s.sshProxy.CollectUsage(); len(stats) > 0 {
 			users = append(users, stats...)
+			for _, stat := range stats {
+				addInboundUsage(inboundTotals, stat.InboundTag, stat.Up, stat.Down)
+			}
 		}
 	}
 	if s.extraVPN != nil {
-		if stats := s.extraVPN.CollectUsage(); len(stats) > 0 {
+		if stats, inbounds := s.extraVPN.CollectUsageWithInbounds(); len(stats) > 0 || len(inbounds) > 0 {
 			users = append(users, stats...)
+			addInbounds(inbounds)
 		}
 	}
-	return users
+	return users, inboundUsageStats(inboundTotals)
 }
 
 func (s *Server) scheduleNodeCLI(args ...string) error {

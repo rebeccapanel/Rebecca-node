@@ -75,15 +75,20 @@ type ovLiveSession struct {
 	Username  string
 	UserID    string
 	Total     int64
+	RX        int64
+	TX        int64
 	Base      int64
 	Limit     int64
 }
 
 type ovAccountingRecord struct {
-	UserID string
-	Total  int64
-	Base   int64
-	Closed bool
+	UserID  string
+	Total   int64
+	Up      int64
+	Down    int64
+	HasDirs bool
+	Base    int64
+	Closed  bool
 }
 
 func newOVManager(dataDir string, installMode string) *ovManager {
@@ -171,8 +176,13 @@ func (m *ovManager) currentRuntime() *ovRuntime {
 }
 
 func (m *ovManager) CollectUsage() []xray.UserStat {
+	users, _ := m.CollectUsageWithInbounds()
+	return users
+}
+
+func (m *ovManager) CollectUsageWithInbounds() ([]xray.UserStat, []xray.InboundStat) {
 	if m == nil {
-		return nil
+		return nil, nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -180,8 +190,9 @@ func (m *ovManager) CollectUsage() []xray.UserStat {
 	if totals == nil {
 		totals = make(map[userUsageKey]int64)
 	}
-	m.collectLiveUsageLocked(totals)
-	return userUsageStats(totals)
+	inboundTotals := map[string]xray.InboundStat{}
+	m.collectLiveUsageLocked(totals, inboundTotals)
+	return userUsageStats(totals), inboundUsageStats(inboundTotals)
 }
 
 func (m *ovManager) writeInbound(inbound ovRuntimeInbound, callback *vpnSessionCallback) error {
@@ -271,7 +282,7 @@ func (m *ovManager) applyInbound(inbound ovRuntimeInbound, restart bool) error {
 			return fmt.Errorf("apply OV direct NAT %s: %w", inbound.Tag, err)
 		}
 	}
-	if ensureIPAccounting(ipAccountingTable("ov_"+name), tunName(inbound.Tag)) {
+	if ensureIPAccountingState(ipAccountingTable("ov_"+name), tunName(inbound.Tag), filepath.Join(dir, "ipacct.json")) {
 		_ = os.WriteFile(filepath.Join(dir, ipAccountingMarker), []byte("1"), 0o600)
 	} else {
 		_ = os.Remove(filepath.Join(dir, ipAccountingMarker))
@@ -375,14 +386,14 @@ func (m *ovManager) dropInboundSessions(name string) {
 	})
 }
 
-func (m *ovManager) collectLiveUsageLocked(stats map[userUsageKey]int64) {
+func (m *ovManager) collectLiveUsageLocked(stats map[userUsageKey]int64, inboundTotals map[string]xray.InboundStat) {
 	accountingPath := filepath.Join(m.baseDir, "accounting.tsv")
 	_ = withVPNFileLock(accountingPath+".lock", func() {
 		records := readOVAccounting(accountingPath)
-		tagByDir := map[string]string{}
+		inboundByDir := map[string]ovRuntimeInbound{}
 		if runtimeConfig := m.currentRuntime(); runtimeConfig != nil {
 			for _, inbound := range runtimeConfig.Inbounds {
-				tagByDir[safeName(inbound.Tag)] = inbound.Tag
+				inboundByDir[safeName(inbound.Tag)] = inbound
 			}
 		}
 		listed := map[string]struct{}{}
@@ -392,7 +403,9 @@ func (m *ovManager) collectLiveUsageLocked(stats map[userUsageKey]int64) {
 					continue
 				}
 				dir := filepath.Join(m.baseDir, entry.Name())
-				inboundTag := tagByDir[entry.Name()]
+				inbound := inboundByDir[entry.Name()]
+				inboundTag := inbound.Tag
+				tproxy := vpnInboundUsesTProxy(inbound.TunnelPort, inbound.Settings)
 				users := readOVUsers(filepath.Join(dir, "users.tsv"))
 				if users != nil {
 					for _, name := range readOVStatusUsernames(filepath.Join(dir, "status.log")) {
@@ -410,10 +423,13 @@ func (m *ovManager) collectLiveUsageLocked(stats map[userUsageKey]int64) {
 								owners[user.IPv4] = user.UserID
 							}
 						}
-						if deltas, ok := collectIPAccounting(filepath.Join(dir, "ipacct.json"), ipAccountingTable("ov_"+entry.Name()), owners); ok {
+						if deltas, ok := collectIPAccountingDirections(filepath.Join(dir, "ipacct.json"), ipAccountingTable("ov_"+entry.Name()), owners); ok {
 							acct = true
 							for uid, delta := range deltas {
-								addUserUsage(stats, "openvpn:"+uid, inboundTag, delta)
+								addUserUsage(stats, "openvpn:"+uid, inboundTag, addUsageCounter(delta.Up, delta.Down))
+								if !tproxy {
+									addInboundUsage(inboundTotals, inboundTag, delta.Up, delta.Down)
+								}
 							}
 						}
 					}
@@ -421,7 +437,7 @@ func (m *ovManager) collectLiveUsageLocked(stats map[userUsageKey]int64) {
 				m.releaseStaleOVSessions(dir, inboundTag, entry.Name())
 				for _, session := range readOVStatus(filepath.Join(dir, "status.log"), users) {
 					listed[session.SessionID] = struct{}{}
-					record := records[session.SessionID]
+					record, existed := records[session.SessionID]
 					if record.Closed {
 						continue
 					}
@@ -431,12 +447,17 @@ func (m *ovManager) collectLiveUsageLocked(stats map[userUsageKey]int64) {
 					if record.Base <= 0 {
 						record.Base = session.Base
 					}
-					if !acct && session.Total > record.Total {
-						addUserUsage(stats, "openvpn:"+session.UserID, inboundTag, session.Total-record.Total)
+					upDelta, downDelta, nextRecord := advanceMonotonicAccountingRecord(record, existed, session.RX, session.TX)
+					if !acct {
+						if delta := addUsageCounter(upDelta, downDelta); delta > 0 {
+							addUserUsage(stats, "openvpn:"+session.UserID, inboundTag, delta)
+							if !tproxy {
+								addInboundUsage(inboundTotals, inboundTag, upDelta, downDelta)
+							}
+						}
 					}
-					record.Total = session.Total
-					records[session.SessionID] = record
-					if session.Limit > 0 && record.Base+session.Total >= session.Limit {
+					records[session.SessionID] = nextRecord
+					if session.Limit > 0 && nextRecord.Base+nextRecord.Total >= session.Limit {
 						killOVClient(dir, session.Username)
 					}
 				}
@@ -549,6 +570,8 @@ func readOVStatus(path string, users map[string]ovUserSnapshot) []ovLiveSession 
 			Username:  user.Username,
 			UserID:    user.UserID,
 			Total:     total,
+			RX:        rx,
+			TX:        tx,
 			Base:      user.UsedTraffic,
 			Limit:     user.DataLimit,
 		})
@@ -596,9 +619,43 @@ func readOVAccounting(path string) map[string]ovAccountingRecord {
 			base, _ = strconv.ParseInt(parts[3], 10, 64)
 		}
 		closed := len(parts) >= 5 && parts[4] == "1"
-		records[parts[0]] = ovAccountingRecord{UserID: parts[1], Total: total, Base: base, Closed: closed}
+		record := ovAccountingRecord{UserID: parts[1], Total: total, Base: base, Closed: closed}
+		if len(parts) >= 7 {
+			up, upErr := strconv.ParseInt(parts[5], 10, 64)
+			down, downErr := strconv.ParseInt(parts[6], 10, 64)
+			if upErr == nil && downErr == nil && up >= 0 && down >= 0 && addUsageCounter(up, down) == total {
+				record.Up = up
+				record.Down = down
+				record.HasDirs = true
+			}
+		}
+		records[parts[0]] = record
 	}
 	return records
+}
+
+func advanceMonotonicAccountingRecord(record ovAccountingRecord, existed bool, curUp, curDown int64) (int64, int64, ovAccountingRecord) {
+	curUp = maxInt64(curUp, 0)
+	curDown = maxInt64(curDown, 0)
+	curTotal := addUsageCounter(curUp, curDown)
+	upDelta, downDelta := diffMonotonicDirectionalCounters(curUp, curDown, directionalCounters{Up: record.Up, Down: record.Down}, record.HasDirs, record.Total, existed)
+	next := record
+	switch {
+	case record.HasDirs:
+		next.Up = maxInt64(maxInt64(record.Up, 0), curUp)
+		next.Down = maxInt64(maxInt64(record.Down, 0), curDown)
+		next.Total = addUsageCounter(next.Up, next.Down)
+		next.HasDirs = true
+	case existed && curTotal <= maxInt64(record.Total, 0):
+		next.Total = maxInt64(record.Total, 0)
+		next.HasDirs = false
+	default:
+		next.Up = curUp
+		next.Down = curDown
+		next.Total = curTotal
+		next.HasDirs = true
+	}
+	return upDelta, downDelta, next
 }
 
 func writeOVAccounting(path string, records map[string]ovAccountingRecord) {
@@ -619,6 +676,12 @@ func writeOVAccounting(path string, records map[string]ovAccountingRecord) {
 			b.WriteByte('1')
 		} else {
 			b.WriteByte('0')
+		}
+		if record.HasDirs {
+			b.WriteByte('\t')
+			b.WriteString(strconv.FormatInt(record.Up, 10))
+			b.WriteByte('\t')
+			b.WriteString(strconv.FormatInt(record.Down, 10))
 		}
 		b.WriteByte('\n')
 	}

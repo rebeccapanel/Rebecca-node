@@ -145,25 +145,31 @@ func (m *wgManager) Apply(runtimeConfig *wgRuntime) error {
 // per interface. A counter that moved backwards (interface recreated, peer
 // re-keyed) is treated as a fresh baseline so we never report a negative delta.
 func (m *wgManager) CollectUsage() []xray.UserStat {
+	users, _ := m.CollectUsageWithInbounds()
+	return users
+}
+
+func (m *wgManager) CollectUsageWithInbounds() ([]xray.UserStat, []xray.InboundStat) {
 	if m == nil || runtime.GOOS == "windows" {
-		return nil
+		return nil, nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	client, err := wgctrl.New()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer client.Close()
 
 	runtimeConfig := m.currentRuntime()
 	if runtimeConfig == nil || len(runtimeConfig.Inbounds) == 0 {
-		return nil
+		return nil, nil
 	}
 	callback := runtimeConfig.SessionCallback
 
 	totals := map[userUsageKey]int64{}
+	inboundTotals := map[string]xray.InboundStat{}
 	for _, inbound := range runtimeConfig.Inbounds {
 		iface := wgIfaceName(inbound.Tag)
 		device, err := client.Device(iface)
@@ -181,43 +187,77 @@ func (m *wgManager) CollectUsage() []xray.UserStat {
 		}
 		m.syncPeerSessions(client, iface, inbound, device, peerByKey, callback)
 		baselines := m.loadBaselines(iface)
+		dirBaselines := m.loadDirBaselines(iface)
 		usageBases := m.loadUsageBases(iface)
-		next := map[string]int64{}
-		nextUsageBases := map[string]int64{}
-		for _, peer := range device.Peers {
-			key := peer.PublicKey.String()
-			current := peer.ReceiveBytes + peer.TransmitBytes
-			next[key] = current
-			userID, ok := userByKey[key]
-			if !ok {
-				continue
-			}
-			runtimePeer := peerByKey[key]
-			usageBase, seenUsageBase := usageBases[key]
-			if !seenUsageBase {
-				usageBase = runtimePeer.UsedTraffic
-			}
-			nextUsageBases[key] = usageBase
-			previous, seen := baselines[key]
-			delta := current
-			if seen && current >= previous {
-				delta = current - previous
-			}
-			if delta > 0 {
-				addUserUsage(totals, wgUsageUID(userID), inbound.Tag, delta)
-			}
-			if runtimePeer.DataLimit != nil && *runtimePeer.DataLimit > 0 && usageBase+current >= *runtimePeer.DataLimit {
-				m.removePeer(client, iface, peer.PublicKey)
-				m.markPeerLimited(inbound.Tag, key, *runtimePeer.DataLimit)
-				delete(next, key)
-				delete(nextUsageBases, key)
-			}
+		next, nextDirs, nextUsageBases, limited := collectWGInboundTraffic(
+			inbound, device.Peers, userByKey, peerByKey, baselines, dirBaselines, usageBases, totals, inboundTotals,
+		)
+		for _, item := range limited {
+			m.removePeer(client, iface, item.publicKey)
+			m.markPeerLimited(inbound.Tag, item.key, item.limit)
 		}
 		m.saveBaselines(iface, next)
+		m.saveDirBaselines(iface, nextDirs)
 		m.saveUsageBases(iface, nextUsageBases)
 	}
 
-	return userUsageStats(totals)
+	return userUsageStats(totals), inboundUsageStats(inboundTotals)
+}
+
+type wgLimitedPeer struct {
+	key       string
+	publicKey wgtypes.Key
+	limit     int64
+}
+
+func collectWGInboundTraffic(
+	inbound wgRuntimeInbound,
+	peers []wgtypes.Peer,
+	userByKey map[string]int64,
+	peerByKey map[string]wgRuntimePeer,
+	baselines map[string]int64,
+	dirBaselines map[string]directionalCounters,
+	usageBases map[string]int64,
+	totals map[userUsageKey]int64,
+	inboundTotals map[string]xray.InboundStat,
+) (map[string]int64, map[string]directionalCounters, map[string]int64, []wgLimitedPeer) {
+	tproxy := vpnInboundUsesTProxy(inbound.TunnelPort, inbound.Settings)
+	next := map[string]int64{}
+	nextDirs := map[string]directionalCounters{}
+	nextUsageBases := map[string]int64{}
+	var limited []wgLimitedPeer
+	for _, peer := range peers {
+		key := peer.PublicKey.String()
+		current := addUsageCounter(peer.ReceiveBytes, peer.TransmitBytes)
+		next[key] = current
+		nextDirs[key] = directionalCounters{Up: peer.ReceiveBytes, Down: peer.TransmitBytes}
+		userID, ok := userByKey[key]
+		if !ok {
+			continue
+		}
+		runtimePeer := peerByKey[key]
+		usageBase, seenUsageBase := usageBases[key]
+		if !seenUsageBase {
+			usageBase = runtimePeer.UsedTraffic
+		}
+		nextUsageBases[key] = usageBase
+		prevDir, seenDir := dirBaselines[key]
+		prevTotal, seenLegacy := baselines[key]
+		upDelta, downDelta := diffDirectionalCounters(peer.ReceiveBytes, peer.TransmitBytes, prevDir, seenDir, prevTotal, seenLegacy)
+		if delta := addUsageCounter(upDelta, downDelta); delta > 0 {
+			addUserUsage(totals, wgUsageUID(userID), inbound.Tag, delta)
+			if !tproxy {
+				addInboundUsage(inboundTotals, inbound.Tag, upDelta, downDelta)
+			}
+		}
+		if runtimePeer.DataLimit != nil && *runtimePeer.DataLimit > 0 && usageBase+current >= *runtimePeer.DataLimit {
+			limited = append(limited, wgLimitedPeer{key: key, publicKey: peer.PublicKey, limit: *runtimePeer.DataLimit})
+			delete(next, key)
+			delete(nextDirs, key)
+			delete(nextUsageBases, key)
+		}
+	}
+	return next, nextDirs, nextUsageBases, limited
 }
 
 func (m *wgManager) markPeerLimited(inboundTag string, publicKey string, limit int64) {
@@ -596,6 +636,10 @@ func (m *wgManager) baselinePath(iface string) string {
 	return filepath.Join(m.baseDir, iface, "baselines.json")
 }
 
+func (m *wgManager) dirBaselinePath(iface string) string {
+	return filepath.Join(m.baseDir, iface, "dir-baselines.json")
+}
+
 func (m *wgManager) usageBasePath(iface string) string {
 	return filepath.Join(m.baseDir, iface, "usage-bases.json")
 }
@@ -622,6 +666,30 @@ func (m *wgManager) saveBaselines(iface string, baselines map[string]int64) {
 		return
 	}
 	_ = os.WriteFile(m.baselinePath(iface), raw, 0o600)
+}
+
+func (m *wgManager) loadDirBaselines(iface string) map[string]directionalCounters {
+	raw, err := os.ReadFile(m.dirBaselinePath(iface))
+	if err != nil {
+		return map[string]directionalCounters{}
+	}
+	out := map[string]directionalCounters{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return map[string]directionalCounters{}
+	}
+	return out
+}
+
+func (m *wgManager) saveDirBaselines(iface string, baselines map[string]directionalCounters) {
+	dir := filepath.Join(m.baseDir, iface)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	raw, err := json.Marshal(baselines)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(m.dirBaselinePath(iface), raw, 0o600)
 }
 
 func (m *wgManager) loadUsageBases(iface string) map[string]int64 {
@@ -659,6 +727,17 @@ func (m *wgManager) pruneBaselines(iface string, desiredKeys map[string]struct{}
 	}
 	if changed {
 		m.saveBaselines(iface, baselines)
+	}
+	dirBaselines := m.loadDirBaselines(iface)
+	dirChanged := false
+	for key := range dirBaselines {
+		if _, ok := desiredKeys[key]; !ok {
+			delete(dirBaselines, key)
+			dirChanged = true
+		}
+	}
+	if dirChanged {
+		m.saveDirBaselines(iface, dirBaselines)
 	}
 }
 
