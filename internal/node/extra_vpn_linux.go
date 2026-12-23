@@ -177,10 +177,37 @@ func (m *extraVPNManager) installAccelBundle() error {
 	return nil
 }
 
-func (m *extraVPNManager) collectUsageLocked() []xray.UserStat {
-	stats := []xray.UserStat{}
-	stats = append(stats, m.collectSSTPUsageLocked()...)
-	stats = append(stats, m.collectAWGUsageLocked()...)
-	stats = append(stats, m.collectGREUsageLocked()...)
-	return stats
+func (m *extraVPNManager) Stop() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for tag, process := range m.awgProcesses {
+		m.stopAWGInboundLocked(tag, process)
+	}
+	m.cleanupStaleAWGPIDsLocked(nil, nil)
+	for tag, process := range m.sstpProcesses {
+		stopManagedProcess(process)
+		_ = removeExtraVPNNetworking("sstp_" + safeName(tag))
+		delete(m.sstpProcesses, tag)
+	}
+	if m.greLearner != nil {
+		m.greLearner.SetPeers(nil)
+	}
+}
+
+func (m *extraVPNManager) collectUsageLocked() ([]xray.UserStat, []xray.InboundStat) {
+	var stats []xray.UserStat
+	var inbounds []xray.InboundStat
+	sstpUsers, sstpInbounds := m.collectSSTPUsageLocked()
+	stats = append(stats, sstpUsers...)
+	inbounds = append(inbounds, sstpInbounds...)
+	awgUsers, awgInbounds := m.collectAWGUsageLocked()
+	stats = append(stats, awgUsers...)
+	inbounds = append(inbounds, awgInbounds...)
+	greUsers, greInbounds := m.collectGREUsageLocked()
+	stats = append(stats, greUsers...)
+	inbounds = append(inbounds, greInbounds...)
+	return stats, normalizeInboundStats(inbounds)
 }

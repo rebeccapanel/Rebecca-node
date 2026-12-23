@@ -88,11 +88,15 @@ func (s *Server) checkpointUsage(users, traffic bool) error {
 		if started {
 			us, _, userErr = s.collectXrayUserStats(5*time.Second, true)
 		}
-		us = append(us, s.collectVPNUsage()...)
+		vpnUsers, vpnInbounds := s.collectVPNUsage()
+		us = append(us, vpnUsers...)
+		in = append(in, vpnInbounds...)
 	}
 	if traffic && started {
 		out, outErr = xray.QueryOutboundStats(s.settings.XrayAPIHost, s.settings.XrayAPIPort, 5*time.Second, true)
-		in, inErr = xray.QueryInboundStats(s.settings.XrayAPIHost, s.settings.XrayAPIPort, 5*time.Second, true)
+		var xrayIn []xray.InboundStat
+		xrayIn, inErr = xray.QueryInboundStats(s.settings.XrayAPIHost, s.settings.XrayAPIPort, 5*time.Second, true)
+		in = append(in, normalizeInboundStats(xrayIn)...)
 	}
 	if err := s.checkUsageStorage(s.usage.appendUsage(us, out, in)); err != nil {
 		return err

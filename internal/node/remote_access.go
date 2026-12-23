@@ -47,12 +47,13 @@ type remoteAccessRuntimeUser struct {
 }
 
 type remoteAccessManager struct {
-	baseDir        string
-	installMode    string
-	mu             sync.Mutex
-	ikev2Pending   map[string]int64
-	ikev2Active    bool
-	ikev2PollStart sync.Once
+	baseDir             string
+	installMode         string
+	mu                  sync.Mutex
+	ikev2Pending        map[string]int64
+	ikev2PendingInbound map[string]directionalCounters
+	ikev2Active         bool
+	ikev2PollStart      sync.Once
 }
 
 func (m *remoteAccessManager) startIKEv2Poller() {
@@ -62,12 +63,21 @@ func (m *remoteAccessManager) startIKEv2Poller() {
 				m.mu.Lock()
 				if m.ikev2Active {
 					stats := map[string]int64{}
-					m.collectIKEv2Live(filepath.Join(m.baseDir, "ikev2"), stats)
+					inboundTag, up, down := m.collectIKEv2Live(filepath.Join(m.baseDir, "ikev2"), stats)
 					if m.ikev2Pending == nil {
 						m.ikev2Pending = map[string]int64{}
 					}
 					for key, value := range stats {
 						m.ikev2Pending[key] += value
+					}
+					if inboundTag != "" && (up > 0 || down > 0) {
+						if m.ikev2PendingInbound == nil {
+							m.ikev2PendingInbound = map[string]directionalCounters{}
+						}
+						cur := m.ikev2PendingInbound[inboundTag]
+						cur.Up = addUsageCounter(cur.Up, up)
+						cur.Down = addUsageCounter(cur.Down, down)
+						m.ikev2PendingInbound[inboundTag] = cur
 					}
 				}
 				m.mu.Unlock()
@@ -930,12 +940,18 @@ func yesNo(value bool) string {
 }
 
 func (m *remoteAccessManager) CollectUsage(protocol string) []xray.UserStat {
+	users, _ := m.CollectUsageWithInbounds(protocol)
+	return users
+}
+
+func (m *remoteAccessManager) CollectUsageWithInbounds(protocol string) ([]xray.UserStat, []xray.InboundStat) {
 	if m == nil {
-		return nil
+		return nil, nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	totals := map[userUsageKey]int64{}
+	inboundTotals := map[string]xray.InboundStat{}
 	base := filepath.Join(m.baseDir, protocol)
 	entries := []string{base}
 	if protocol == "anyconnect" {
@@ -950,20 +966,31 @@ func (m *remoteAccessManager) CollectUsage(protocol string) []xray.UserStat {
 	}
 	runtimeConfig := m.runtimeConfig(protocol)
 	for _, dir := range entries {
-		inboundTag := ""
+		var matched remoteAccessRuntimeInbound
+		hasInbound := false
 		if runtimeConfig != nil {
 			for _, inbound := range runtimeConfig.Inbounds {
 				if protocol != "anyconnect" || safeName(inbound.Tag) == filepath.Base(dir) {
-					inboundTag = inbound.Tag
+					matched = inbound
+					hasInbound = true
 					break
 				}
 			}
 		}
+		inboundTag := matched.Tag
 		stats := map[string]int64{}
+		var inboundUp, inboundDown int64
 		if protocol == "anyconnect" {
-			m.collectAnyConnectLive(dir, stats)
+			inboundUp, inboundDown = m.collectAnyConnectLive(dir, stats)
 		} else if protocol == "ikev2" {
-			m.collectIKEv2Live(dir, stats)
+			liveTag, liveUp, liveDown := m.collectIKEv2Live(dir, stats)
+			if liveTag != "" && (liveUp > 0 || liveDown > 0) {
+				addInboundUsage(inboundTotals, liveTag, liveUp, liveDown)
+			}
+			for tag, pending := range m.ikev2PendingInbound {
+				addInboundUsage(inboundTotals, tag, pending.Up, pending.Down)
+			}
+			m.ikev2PendingInbound = nil
 			for key, value := range m.ikev2Pending {
 				stats[key] += value
 			}
@@ -985,13 +1012,18 @@ func (m *remoteAccessManager) CollectUsage(protocol string) []xray.UserStat {
 		for uid, value := range stats {
 			addUserUsage(totals, uid, inboundTag, value)
 		}
+		if protocol == "anyconnect" && hasInbound && !vpnInboundUsesTProxy(matched.TunnelPort, matched.Settings) {
+			addInboundUsage(inboundTotals, inboundTag, inboundUp, inboundDown)
+		}
 	}
-	return userUsageStats(totals)
+	return userUsageStats(totals), inboundUsageStats(inboundTotals)
 }
 
 type ikev2Child struct {
-	ID    string
-	Bytes int64
+	ID       string
+	Bytes    int64
+	InBytes  int64
+	OutBytes int64
 }
 
 type ikev2Session struct {
@@ -1042,10 +1074,12 @@ func parseIKEv2SAs(raw string) []ikev2Session {
 			child := ikev2Child{ID: chunk[childLoc[2]:childLoc[3]]}
 			if match := ikev2BytesInRx.FindStringSubmatch(childChunk); match != nil {
 				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.InBytes += value
 				child.Bytes += value
 			}
 			if match := ikev2BytesOutRx.FindStringSubmatch(childChunk); match != nil {
 				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.OutBytes += value
 				child.Bytes += value
 			}
 			session.Children = append(session.Children, child)
@@ -1055,10 +1089,12 @@ func parseIKEv2SAs(raw string) []ikev2Session {
 			child := ikev2Child{ID: "0"}
 			if match := ikev2BytesInRx.FindStringSubmatch(chunk); match != nil {
 				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.InBytes += value
 				child.Bytes += value
 			}
 			if match := ikev2BytesOutRx.FindStringSubmatch(chunk); match != nil {
 				value, _ := strconv.ParseInt(match[1], 10, 64)
+				child.OutBytes += value
 				child.Bytes += value
 			}
 			session.Children = append(session.Children, child)
@@ -1071,28 +1107,32 @@ func parseIKEv2SAs(raw string) []ikev2Session {
 	return result
 }
 
-func (m *remoteAccessManager) collectIKEv2Live(dir string, stats map[string]int64) {
+func (m *remoteAccessManager) collectIKEv2Live(dir string, stats map[string]int64) (string, int64, int64) {
 	users := readRemoteAccessUsers(filepath.Join(dir, "users.tsv"))
 	if users == nil || !commandExists("swanctl") {
-		return
+		return "", 0, 0
 	}
 	output, err := exec.Command("swanctl", "--list-sas", "--ike", "rebecca-ikev2", "--raw", "--noblock").Output()
 	if err != nil {
-		return
+		return "", 0, 0
 	}
 	accountingPath := filepath.Join(dir, "accounting.tsv")
 	records := readOVAccounting(accountingPath)
 	active := map[string]struct{}{}
 	runtimeConfig := m.runtimeConfig("ikev2")
 	callback, inboundTag, accounting := (*vpnSessionCallback)(nil), "ikev2", true
+	emitInbound := false
 	if runtimeConfig != nil {
 		callback = runtimeConfig.SessionCallback
 		if len(runtimeConfig.Inbounds) > 0 {
-			inboundTag = runtimeConfig.Inbounds[0].Tag
-			accounting = boolValue(runtimeConfig.Inbounds[0].Settings["accounting_enabled"], true)
+			inbound := runtimeConfig.Inbounds[0]
+			inboundTag = inbound.Tag
+			accounting = boolValue(inbound.Settings["accounting_enabled"], true)
+			emitInbound = !vpnInboundUsesTProxy(inbound.TunnelPort, inbound.Settings)
 		}
 	}
 	now := time.Now().Unix()
+	var inboundUp, inboundDown int64
 	for _, session := range parseIKEv2SAs(string(output)) {
 		user, ok := users[session.Username]
 		if !ok {
@@ -1106,12 +1146,17 @@ func (m *remoteAccessManager) collectIKEv2Live(dir string, stats map[string]int6
 		var counted int64
 		for _, child := range session.Children {
 			childKey := "c:" + session.ID + ":" + child.ID
-			childRecord := records[childKey]
-			if child.Bytes > childRecord.Total {
-				counted += child.Bytes - childRecord.Total
+			childRecord, childExisted := records[childKey]
+			upDelta, downDelta, nextChild := advanceMonotonicAccountingRecord(childRecord, childExisted, child.InBytes, child.OutBytes)
+			if delta := addUsageCounter(upDelta, downDelta); delta > 0 {
+				counted = addUsageCounter(counted, delta)
+				if accounting && emitInbound {
+					inboundUp = addUsageCounter(inboundUp, upDelta)
+					inboundDown = addUsageCounter(inboundDown, downDelta)
+				}
 			}
-			childRecord.UserID, childRecord.Base, childRecord.Total = record.UserID, record.Base, child.Bytes
-			records[childKey], active[childKey] = childRecord, struct{}{}
+			nextChild.UserID, nextChild.Base = record.UserID, record.Base
+			records[childKey], active[childKey] = nextChild, struct{}{}
 		}
 		if accounting && counted > 0 {
 			stats["ikev2:"+record.UserID] += counted
@@ -1144,6 +1189,10 @@ func (m *remoteAccessManager) collectIKEv2Live(dir string, stats map[string]int6
 		delete(records, sessionID)
 	}
 	writeOVAccounting(accountingPath, records)
+	if !emitInbound {
+		return "", 0, 0
+	}
+	return inboundTag, inboundUp, inboundDown
 }
 
 func (m *remoteAccessManager) runtimeConfig(protocol string) *remoteAccessRuntime {
@@ -1216,20 +1265,20 @@ func remoteAccessUserAvailable(status string, used, limit, expire, now int64) bo
 	return expire <= 0 || now < expire
 }
 
-func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string]int64) {
+func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string]int64) (int64, int64) {
 	users := readRemoteAccessUsers(filepath.Join(dir, "users.tsv"))
 	if users == nil {
-		return
+		return 0, 0
 	}
 	output, err := exec.Command("occtl", "--json", "--socket-file", anyConnectOcctlSocket(dir), "show", "users").Output()
 	if err != nil {
-		return
+		return 0, 0
 	}
 	var sessions []map[string]any
 	if json.Unmarshal(output, &sessions) != nil {
-		return
+		return 0, 0
 	}
-	links := interfaceByteTotals()
+	links := interfaceByteDirections()
 	accountingPath := filepath.Join(dir, "accounting.tsv")
 	records := readOVAccounting(accountingPath)
 	active := map[string]struct{}{}
@@ -1245,6 +1294,7 @@ func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string
 		}
 	}
 	now := time.Now().Unix()
+	var inboundUp, inboundDown int64
 	for _, session := range sessions {
 		username := firstString(session["Username"], session["username"])
 		user, ok := users[username]
@@ -1259,19 +1309,29 @@ func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string
 			continue
 		}
 		device := firstString(session["Device"], session["device"])
-		total := links[device]
+		counters := links[device]
+		total := addUsageCounter(counters.Up, counters.Down)
 		if total == 0 {
-			total = parseHumanBytes(firstString(session["RX"])) + parseHumanBytes(firstString(session["TX"]))
+			counters = directionalCounters{
+				Up:   parseHumanBytes(firstString(session["RX"])),
+				Down: parseHumanBytes(firstString(session["TX"])),
+			}
+			total = addUsageCounter(counters.Up, counters.Down)
 		}
 		record, existed := records[sessionID]
 		if record.UserID == "" {
 			record.UserID = strconv.FormatInt(user.UserID, 10)
 			record.Base = user.Used
 		}
-		if accounting && total > record.Total {
-			stats["anyconnect:"+record.UserID] += total - record.Total
+		upDelta, downDelta, nextRecord := advanceMonotonicAccountingRecord(record, existed, counters.Up, counters.Down)
+		if accounting {
+			if delta := addUsageCounter(upDelta, downDelta); delta > 0 {
+				stats["anyconnect:"+nextRecord.UserID] += delta
+				inboundUp = addUsageCounter(inboundUp, upDelta)
+				inboundDown = addUsageCounter(inboundDown, downDelta)
+			}
 		}
-		record.Total = total
+		record = nextRecord
 		records[sessionID], active[sessionID] = record, struct{}{}
 		assignedIP := firstString(session["IPv4"], session["IP"], user.AssignedIP)
 		clientIP := firstString(session["Remote IP"])
@@ -1299,9 +1359,22 @@ func (m *remoteAccessManager) collectAnyConnectLive(dir string, stats map[string
 		delete(records, sessionID)
 	}
 	writeOVAccounting(accountingPath, records)
+	return inboundUp, inboundDown
 }
 
 func interfaceByteTotals() map[string]int64 {
+	dirs := interfaceByteDirections()
+	if dirs == nil {
+		return nil
+	}
+	result := make(map[string]int64, len(dirs))
+	for name, counters := range dirs {
+		result[name] = addUsageCounter(counters.Up, counters.Down)
+	}
+	return result
+}
+
+func interfaceByteDirections() map[string]directionalCounters {
 	output, err := exec.Command("ip", "-s", "-j", "link", "show").Output()
 	if err != nil {
 		return nil
@@ -1320,9 +1393,9 @@ func interfaceByteTotals() map[string]int64 {
 	if json.Unmarshal(output, &links) != nil {
 		return nil
 	}
-	result := make(map[string]int64, len(links))
+	result := make(map[string]directionalCounters, len(links))
 	for _, link := range links {
-		result[link.Name] = link.Stats.RX.Bytes + link.Stats.TX.Bytes
+		result[link.Name] = directionalCounters{Up: link.Stats.RX.Bytes, Down: link.Stats.TX.Bytes}
 	}
 	return result
 }

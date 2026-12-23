@@ -96,25 +96,36 @@ func (m *pptpManager) currentRuntime() *pptpRuntime {
 }
 
 func (m *pptpManager) CollectUsage() []xray.UserStat {
+	users, _ := m.CollectUsageWithInbounds()
+	return users
+}
+
+func (m *pptpManager) CollectUsageWithInbounds() ([]xray.UserStat, []xray.InboundStat) {
 	if m == nil {
-		return nil
+		return nil, nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	inboundTag := ""
+	var inbound pptpRuntimeInbound
+	hasInbound := false
 	if runtimeConfig := m.currentRuntime(); runtimeConfig != nil && len(runtimeConfig.Inbounds) > 0 {
-		inboundTag = runtimeConfig.Inbounds[0].Tag
+		inbound = runtimeConfig.Inbounds[0]
+		hasInbound = true
 	}
 	stats := map[string]int64{}
 	for key, value := range drainVPNDisconnects(m.baseDir, false) {
 		stats[key.UID] = value
 	}
-	collectPPPLiveUsage(m.baseDir, "pptp", stats)
+	up, down := collectPPPLiveUsage(m.baseDir, "pptp", stats)
 	out := make([]xray.UserStat, 0, len(stats))
 	for uid, value := range stats {
-		out = append(out, xray.UserStat{UID: uid, Value: value, InboundTag: inboundTag})
+		out = append(out, xray.UserStat{UID: uid, Value: value, InboundTag: inbound.Tag})
 	}
-	return out
+	inboundTotals := map[string]xray.InboundStat{}
+	if hasInbound && !vpnInboundUsesTProxy(inbound.TunnelPort, inbound.Settings) {
+		addInboundUsage(inboundTotals, inbound.Tag, up, down)
+	}
+	return out, inboundUsageStats(inboundTotals)
 }
 
 func (m *pptpManager) writeInbound(inbound pptpRuntimeInbound) error {
