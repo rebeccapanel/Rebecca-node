@@ -414,10 +414,15 @@ func (b *usageBuffer) addUsersLocked(samples []xray.UserStat) {
 }
 
 func (b *usageBuffer) userBatch(samples []xray.UserStat) (string, []xray.UserStat, error) {
+	return b.userBatchWithInbounds(samples, nil)
+}
+
+func (b *usageBuffer) userBatchWithInbounds(samples []xray.UserStat, inbounds []xray.InboundStat) (string, []xray.UserStat, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	b.addUsersLocked(samples)
+	b.addInboundLocked(inbounds)
 	if b.activeUserBatch != "" {
 		if err := b.persistLocked(); err != nil {
 			return "", nil, err

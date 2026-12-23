@@ -68,6 +68,9 @@ func (s *Server) ServeControl(ctx context.Context) error {
 			log.Printf("final usage checkpoint: %v", err)
 		}
 		s.core.Stop()
+		if s.extraVPN != nil {
+			s.extraVPN.Stop()
+		}
 	}()
 	tlsConfig, err := loadGRPCServerTLS(s.settings)
 	if err != nil {
@@ -603,6 +606,7 @@ func (s *Server) collectBufferedUsers(reset bool) (string, []xray.UserStat, []us
 	}
 	defer s.usage.discardStage()
 	var stats []xray.UserStat
+	var vpnInbounds []xray.InboundStat
 	var speeds []userTrafficSpeed
 	var sourceErr error
 	if reset && s.core.Started() {
@@ -613,9 +617,11 @@ func (s *Server) collectBufferedUsers(reset bool) (string, []xray.UserStat, []us
 		}
 	}
 	if reset {
-		stats = append(stats, s.collectVPNUsage()...)
+		var vpnUsers []xray.UserStat
+		vpnUsers, vpnInbounds = s.collectVPNUsage()
+		stats = append(stats, vpnUsers...)
 	}
-	id, pending, err := s.usage.userBatch(stats)
+	id, pending, err := s.usage.userBatchWithInbounds(stats, vpnInbounds)
 	if err := s.checkUsageStorage(err); err != nil {
 		return "", nil, nil, err
 	}
@@ -742,6 +748,7 @@ func (api *grpcAPI) collectOutboundUsage(req *nodev1.CollectUsageRequest) (*node
 			}
 			return nil, status.Error(codes.Unavailable, err.Error())
 		}
+		inboundStats = normalizeInboundStats(inboundStats)
 	}
 	batchID, pending, pendingInbounds, err := s.usage.outboundBatch(stats, inboundStats)
 	if err := s.checkUsageStorage(err); err != nil {
@@ -758,7 +765,7 @@ func (api *grpcAPI) collectOutboundUsage(req *nodev1.CollectUsageRequest) (*node
 			Down: uint64(maxInt64(stat.Down, 0)),
 		})
 	}
-	for _, stat := range pendingInbounds {
+	for _, stat := range normalizeInboundStats(pendingInbounds) {
 		res.InboundStats = append(res.InboundStats, &nodev1.InboundUsageSample{
 			Tag:  stat.Tag,
 			Up:   uint64(maxInt64(stat.Up, 0)),
