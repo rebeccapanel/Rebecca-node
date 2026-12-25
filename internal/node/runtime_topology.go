@@ -124,6 +124,12 @@ func runtimeInboundSwappable(inbound map[string]any) bool {
 	return true
 }
 
+func outboundUsesMultiplex(outbound map[string]any) bool {
+	settings, _ := outbound["settings"].(map[string]any)
+	_, ok := settings["multiplex"]
+	return ok
+}
+
 func runtimeOutboundDelta(cached, incoming map[string]any, delta *runtimeTopologyDelta) bool {
 	if reflect.DeepEqual(cached["outbounds"], incoming["outbounds"]) {
 		return true
@@ -152,11 +158,17 @@ func runtimeOutboundDelta(cached, incoming map[string]any, delta *runtimeTopolog
 		}
 		delta.removeOutbounds = append(delta.removeOutbounds, tag)
 		if exists {
+			if outboundUsesMultiplex(next) {
+				return false
+			}
 			delta.addOutbounds = append(delta.addOutbounds, next)
 		}
 	}
 	for _, outbound := range incomingList {
 		if _, exists := cachedByTag[asString(outbound["tag"])]; !exists {
+			if outboundUsesMultiplex(outbound) {
+				return false
+			}
 			delta.addOutbounds = append(delta.addOutbounds, outbound)
 		}
 	}

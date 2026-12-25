@@ -309,9 +309,15 @@ func outboundTargetFromConfig(outbound map[string]any) (outboundTarget, bool) {
 	protocol := strings.ToLower(strings.TrimSpace(fmt.Sprint(outbound["protocol"])))
 	switch protocol {
 	case "vmess", "vless":
-		return targetFromArray(settings["vnext"], "address", "port")
+		if _, nested := settings["vnext"]; nested {
+			return targetFromArray(settings["vnext"], "address", "port")
+		}
+		return targetFromArray([]any{settings}, "address", "port")
 	case "trojan", "shadowsocks", "socks", "http":
-		return targetFromArray(settings["servers"], "address", "port")
+		if _, nested := settings["servers"]; nested {
+			return targetFromArray(settings["servers"], "address", "port")
+		}
+		return targetFromArray([]any{settings}, "address", "port")
 	case "hysteria":
 		address := stringFromMap(settings, "address")
 		port := intFromAny(settings["port"])

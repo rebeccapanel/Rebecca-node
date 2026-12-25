@@ -167,8 +167,7 @@ func managedServiceError(ctx context.Context, outbound map[string]any, kind stri
 		}
 	}
 	dialer := net.Dialer{Timeout: 200 * time.Millisecond}
-	settings, _ := outbound["settings"].(map[string]any)
-	server := mapList(settings["servers"])[0]
+	server := socksServer(outbound)
 	address := strings.Trim(strings.TrimSpace(managedString(server["address"])), "[]")
 	if strings.EqualFold(address, "localhost") {
 		address = "127.0.0.1"

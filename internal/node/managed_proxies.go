@@ -154,22 +154,27 @@ func localSocksDetails(outbound map[string]any) (uint32, string, string, bool) {
 	if strings.ToLower(strings.TrimSpace(managedString(outbound["protocol"]))) != "socks" {
 		return 0, "", "", false
 	}
-	settings, _ := outbound["settings"].(map[string]any)
-	servers := mapList(settings["servers"])
-	if len(servers) == 0 || !isLocalAddress(managedString(servers[0]["address"])) {
+	server := socksServer(outbound)
+	if !isLocalAddress(managedString(server["address"])) {
 		return 0, "", "", false
 	}
-	port, err := uint32Value(servers[0]["port"])
+	port, err := uint32Value(server["port"])
 	if err != nil || port < 1024 || port > 65535 {
 		return 0, "", "", false
 	}
-	username, password := "", ""
-	users := mapList(servers[0]["users"])
-	if len(users) > 0 {
-		username = managedString(users[0]["user"])
-		password = managedString(users[0]["pass"])
+	account := server
+	if users := mapList(server["users"]); len(users) > 0 {
+		account = users[0]
 	}
-	return port, username, password, true
+	return port, managedString(account["user"]), managedString(account["pass"]), true
+}
+
+func socksServer(outbound map[string]any) map[string]any {
+	settings, _ := outbound["settings"].(map[string]any)
+	if servers := mapList(settings["servers"]); len(servers) > 0 {
+		return servers[0]
+	}
+	return settings
 }
 
 func managedString(value any) string {
