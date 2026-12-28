@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
@@ -705,7 +706,23 @@ func killOVClient(dir string, username string) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	_, _ = fmt.Fprintf(conn, "kill %s\nquit\n", username)
+	reader := bufio.NewReader(conn)
+	if _, err := reader.ReadString('\n'); err != nil {
+		return
+	}
+	if _, err := fmt.Fprintf(conn, "kill %s\n", username); err != nil {
+		return
+	}
+	for {
+		reply, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if strings.HasPrefix(reply, "SUCCESS:") || strings.HasPrefix(reply, "ERROR:") {
+			break
+		}
+	}
+	_, _ = fmt.Fprint(conn, "quit\n")
 }
 
 func ovManagementPort(configPath string) int {
