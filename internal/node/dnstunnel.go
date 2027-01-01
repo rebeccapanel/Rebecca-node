@@ -34,8 +34,10 @@ func isDNSTunnelProtocol(protocol string) bool {
 type dnsTunnelPlan struct {
 	tag, protocol, listen    string
 	domains                  []string
-	upstream, user, password string
-	proxy, tcp, backendTCP   bool
+	upstream                 string
+	logins                   []dnsLogin
+	proxy, ssh, tcp          bool
+	backendTCP               bool
 	fallback                 string
 	access                   string
 	env                      []string
@@ -61,6 +63,18 @@ func planMasterDNS(protocol string, inbound extraRuntimeInbound) (dnsTunnelPlan,
 		return dnsTunnelPlan{}, err
 	}
 	plan := dnsTunnelPlan{tag: inbound.Tag, protocol: protocol, listen: config.listen}
+	method := dnsMethod(inbound.Settings, true)
+	switch method {
+	case dnsMethodSSH:
+		if plan.logins, err = requireDNSLogins(method, inbound.Settings); err != nil {
+			return dnsTunnelPlan{}, err
+		}
+		plan.ssh = true
+	case dnsMethodCustom, dnsMethodXray:
+		if mode := asString(inbound.Settings["protocol_type"]); mode != "TCP" && inbound.Settings["external_socks5"] != true {
+			return dnsTunnelPlan{}, errors.New("this method needs a forward address: choose the TCP mode or an external SOCKS5 proxy")
+		}
+	}
 	for _, domain := range strings.Split(config.domain, ",") {
 		plan.domains = append(plan.domains, strings.TrimSpace(domain))
 	}
@@ -68,9 +82,20 @@ func planMasterDNS(protocol string, inbound extraRuntimeInbound) (dnsTunnelPlan,
 		disabled, _ := inbound.Settings["disable_tcp"].(bool)
 		plan.tcp, plan.backendTCP = !disabled, !disabled
 	}
-	plan.render = func(dir string, port int, _ string) (map[string][]byte, []string) {
+	plan.render = func(dir string, port int, upstream string) (map[string][]byte, []string) {
 		path := filepath.Join(dir, "server_config.toml")
-		files := map[string][]byte{"server_config.toml": []byte(config.toml("127.0.0.1", port)), "encrypt_key.txt": []byte(config.key)}
+		current := config
+		if plan.ssh {
+			host, sshPort, _ := net.SplitHostPort(upstream)
+			settings := map[string]any{}
+			for key, value := range inbound.Settings {
+				settings[key] = value
+			}
+			settings["protocol_type"], settings["external_socks5"] = "TCP", false
+			settings["forward_ip"], settings["forward_port"] = host, func() float64 { number, _ := strconv.Atoi(sshPort); return float64(number) }()
+			current.options, _ = masterDNSOptions(settings, protocol == cottenDNSProtocol)
+		}
+		files := map[string][]byte{"server_config.toml": []byte(current.toml("127.0.0.1", port)), "encrypt_key.txt": []byte(config.key)}
 		if protocol == cottenDNSProtocol {
 			return files, []string{"-config", path}
 		}
@@ -86,8 +111,8 @@ func planForwardTunnel(inbound extraRuntimeInbound) (dnsTunnelPlan, error) {
 	}
 	plan := dnsTunnelPlan{
 		tag: inbound.Tag, protocol: config.protocol, listen: config.listen, domains: config.domains,
-		upstream: config.upstream, user: config.user, password: config.password,
-		proxy: config.upstream == "", tcp: !config.noTCP && config.protocol != slipstreamProtocol,
+		upstream: config.upstream, logins: config.logins,
+		proxy: config.method == dnsMethodSocks5, ssh: config.method == dnsMethodSSH, tcp: !config.noTCP && config.protocol != slipstreamProtocol,
 		backendTCP: !config.noTCP && config.protocol == vayDNSProtocol, fallback: config.fallback,
 	}
 	if config.protocol == slipstreamProtocol {
@@ -187,7 +212,7 @@ func planSoar(inbound extraRuntimeInbound) (dnsTunnelPlan, error) {
 
 func (p dnsTunnelPlan) fingerprint(address string) (string, error) {
 	files, args := p.render("", 0, p.upstream)
-	encoded, err := json.Marshal([]any{p.protocol, address, p.domains, p.upstream, p.user, p.password, p.tcp, p.fallback, p.access, p.env, files, args})
+	encoded, err := json.Marshal([]any{p.protocol, address, p.domains, p.upstream, p.logins, p.ssh, p.tcp, p.fallback, p.access, p.env, files, args})
 	return string(encoded), err
 }
 

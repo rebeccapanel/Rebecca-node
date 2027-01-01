@@ -80,7 +80,7 @@ func TestDNSFrontRouting(t *testing.T) {
 }
 
 func TestLocalSocksRefusesLocalTargets(t *testing.T) {
-	server, err := startLocalSocks("user", "secret")
+	server, err := startLocalSocks([]dnsLogin{{"user", "secret"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestVayDNSConfig(t *testing.T) {
 	inbound.Settings["extra_options"] = ""
 	inbound.Settings["upstream_mode"] = "custom"
 	inbound.Settings["upstream"] = "127.0.0.1:1080"
-	if config, err = parseVayDNSInbound(inbound); err != nil || config.upstream != "127.0.0.1:1080" || config.user != "" {
+	if config, err = parseVayDNSInbound(inbound); err != nil || config.upstream != "127.0.0.1:1080" || len(config.logins) != 0 {
 		t.Fatal(config, err)
 	}
 }

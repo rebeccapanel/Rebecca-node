@@ -33,10 +33,12 @@ var (
 
 type vayDNSConfig struct {
 	protocol                                     string
-	listen, privateKey, upstream, user, password string
-	domains, flags                               []string
-	fallback                                     string
-	noTCP                                        bool
+	listen, privateKey, upstream string
+	method                       string
+	logins                       []dnsLogin
+	domains, flags               []string
+	fallback                     string
+	noTCP                        bool
 }
 
 func validFallback(address string) bool {
@@ -65,17 +67,19 @@ func parseVayDNSInbound(inbound extraRuntimeInbound) (vayDNSConfig, error) {
 	if key, err := hex.DecodeString(config.privateKey); config.protocol != slipstreamProtocol && (err != nil || len(key) != 32) {
 		return config, errors.New("private key must contain 64 hexadecimal characters")
 	}
-	if asString(settings["upstream_mode"]) == "custom" {
+	config.method = dnsMethod(settings, false)
+	if config.method == dnsMethodCustom || config.method == dnsMethodXray {
 		config.upstream = strings.TrimSpace(asString(settings["upstream"]))
 		host, port, err := net.SplitHostPort(config.upstream)
 		if number, _ := strconv.Atoi(port); err != nil || host == "" || number < 1 || number > 65535 {
 			return config, errors.New("upstream must be host:port")
 		}
 	} else {
-		config.user, config.password = asString(settings["username"]), asString(settings["password"])
-		if config.user == "" || config.password == "" || len(config.user) > 255 || len(config.password) > 255 {
-			return config, errors.New("the built-in proxy requires a username and password")
+		logins, err := requireDNSLogins(config.method, settings)
+		if err != nil {
+			return config, err
 		}
+		config.logins = logins
 	}
 	if config.protocol == dnsttProtocol {
 		if len(config.domains) != 1 {
