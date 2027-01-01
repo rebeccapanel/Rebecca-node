@@ -575,7 +575,7 @@ func (s *Server) applyExtraRuntime(runtimeConfig *extraRuntime) (result string) 
 			switch strings.ToLower(strings.TrimSpace(inbound.Protocol)) {
 			case "ssh":
 				hasSSH = true
-			case "mtproto", "web", masterDNSProtocol, vayDNSProtocol, dnsttProtocol:
+			case "mtproto", "web", masterDNSProtocol, cottenDNSProtocol, vayDNSProtocol, dnsttProtocol, slipstreamProtocol, soarProtocol:
 				hasExternal = true
 			case "sstp", "amneziawg", "gre":
 				hasExtraVPN = true

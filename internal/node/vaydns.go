@@ -18,7 +18,7 @@ const (
 	dnsttVersion   = "v1.20260501.0"
 )
 
-var vayDNSAssets = map[string]struct{ name, sha256 string }{
+var vayDNSAssets = map[string]dnsAsset{
 	"amd64": {"vaydns-server-linux-amd64", "2192ac845617a451a00f69a494cdc340e50bc81dab785b6884ccda1ec43dd25b"},
 	"arm64": {"vaydns-server-linux-arm64", "6446285098c9af97e3fa398d50153db89835b2e94108ca3b3633d36ef6857eba"},
 }
@@ -39,6 +39,12 @@ type vayDNSConfig struct {
 	noTCP                                        bool
 }
 
+func validFallback(address string) bool {
+	host, port, err := net.SplitHostPort(address)
+	number, _ := strconv.Atoi(port)
+	return err == nil && host != "" && number >= 1 && number <= 65535 && number != masterDNSPort
+}
+
 func parseVayDNSInbound(inbound extraRuntimeInbound) (vayDNSConfig, error) {
 	settings := inbound.Settings
 	config := vayDNSConfig{
@@ -56,7 +62,7 @@ func parseVayDNSInbound(inbound extraRuntimeInbound) (vayDNSConfig, error) {
 		}
 		config.domains = append(config.domains, domain)
 	}
-	if key, err := hex.DecodeString(config.privateKey); err != nil || len(key) != 32 {
+	if key, err := hex.DecodeString(config.privateKey); config.protocol != slipstreamProtocol && (err != nil || len(key) != 32) {
 		return config, errors.New("private key must contain 64 hexadecimal characters")
 	}
 	if asString(settings["upstream_mode"]) == "custom" {
@@ -80,12 +86,21 @@ func parseVayDNSInbound(inbound extraRuntimeInbound) (vayDNSConfig, error) {
 		}
 		return config, nil
 	}
-	config.noTCP, _ = settings["disable_tcp"].(bool)
-	if config.fallback = strings.TrimSpace(asString(settings["fallback"])); config.fallback != "" {
-		host, port, err := net.SplitHostPort(config.fallback)
-		if number, _ := strconv.Atoi(port); err != nil || host == "" || number < 1 || number > 65535 || number == masterDNSPort {
+	if config.protocol == slipstreamProtocol {
+		if config.fallback = strings.TrimSpace(asString(settings["fallback"])); config.fallback != "" && !validFallback(config.fallback) {
 			return config, errors.New("fallback must be host:port on a port other than 53")
 		}
+		if connections := intSetting(settings, "max_connections", 0); connections > 0 {
+			config.flags = append(config.flags, "--max-connections", strconv.Itoa(connections))
+		}
+		if idle := intSetting(settings, "idle_timeout_seconds", 0); idle > 0 {
+			config.flags = append(config.flags, "--idle-timeout-seconds", strconv.Itoa(idle))
+		}
+		return config, nil
+	}
+	config.noTCP, _ = settings["disable_tcp"].(bool)
+	if config.fallback = strings.TrimSpace(asString(settings["fallback"])); config.fallback != "" && !validFallback(config.fallback) {
+		return config, errors.New("fallback must be host:port on a port other than 53")
 	}
 	level := asString(settings["log_level"])
 	if !slices.Contains([]string{"debug", "info", "warning", "error"}, level) {

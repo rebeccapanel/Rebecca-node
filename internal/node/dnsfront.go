@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,21 +18,28 @@ const (
 	dnsResolvedAddress  = "127.0.0.53:53"
 )
 
-type dnsFront struct {
-	domains          []string
-	tunnel, resolver string
-	packets          net.PacketConn
-	listener         net.Listener
-	slots            chan struct{}
-	stop             context.CancelFunc
-	ctx              context.Context
-	wg               sync.WaitGroup
-	fallback         string
-	mu               sync.Mutex
-	sessions         map[string]net.Conn
+type dnsRoute struct {
+	domain, backend string
+	tcp             bool
 }
 
-func startDNSFront(address string, domains []string, tunnel, resolver, fallback string, tcp bool) (*dnsFront, error) {
+type dnsFront struct {
+	routes   []dnsRoute
+	resolver string
+	packets  net.PacketConn
+	listener net.Listener
+	slots    chan struct{}
+	stop     context.CancelFunc
+	ctx      context.Context
+	wg       sync.WaitGroup
+	fallback string
+	mu       sync.Mutex
+	sessions map[string]net.Conn
+}
+
+func startDNSFront(address string, routes []dnsRoute, resolver, fallback string, tcp bool) (*dnsFront, error) {
+	routes = slices.Clone(routes)
+	slices.SortStableFunc(routes, func(a, b dnsRoute) int { return len(b.domain) - len(a.domain) })
 	packets, err := net.ListenPacket("udp", address)
 	if err != nil {
 		return nil, err
@@ -45,7 +53,7 @@ func startDNSFront(address string, domains []string, tunnel, resolver, fallback 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	front := &dnsFront{
-		domains: domains, tunnel: tunnel, resolver: resolver, packets: packets, listener: listener,
+		routes: routes, resolver: resolver, packets: packets, listener: listener,
 		slots: make(chan struct{}, dnsFrontMaxInflight), ctx: ctx, stop: cancel,
 		fallback: fallback, sessions: map[string]net.Conn{},
 	}
@@ -72,16 +80,16 @@ func (f *dnsFront) Close() {
 	}
 }
 
-func (f *dnsFront) route(name string, source net.IP) string {
-	for _, domain := range f.domains {
-		if name == domain || strings.HasSuffix(name, "."+domain) {
-			return f.tunnel
+func (f *dnsFront) route(name string, source net.IP) dnsRoute {
+	for _, route := range f.routes {
+		if name == route.domain || strings.HasSuffix(name, "."+route.domain) {
+			return route
 		}
 	}
 	if isLocalSource(source) {
-		return f.resolver
+		return dnsRoute{backend: f.resolver, tcp: true}
 	}
-	return ""
+	return dnsRoute{}
 }
 
 func (f *dnsFront) serveUDP() {
@@ -104,7 +112,7 @@ func (f *dnsFront) serveUDP() {
 			f.forwardFallback(buffer[:size], client)
 			continue
 		}
-		backend := f.route(name, source.IP)
+		backend := f.route(name, source.IP).backend
 		if backend == "" {
 			_, _ = f.packets.WriteTo(dnsRefused(buffer[:end]), client)
 			continue
@@ -219,13 +227,16 @@ func (f *dnsFront) relayTCP(client net.Conn) {
 	if !ok || !isTCP {
 		return
 	}
-	backend := f.route(name, source.IP)
-	if backend == "" {
+	route := f.route(name, source.IP)
+	if route.backend == "" {
 		reply := dnsRefused(query[:end])
 		_, _ = client.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...))
 		return
 	}
-	upstream, err := net.DialTimeout("tcp", backend, dnsFrontTimeout)
+	if !route.tcp {
+		return
+	}
+	upstream, err := net.DialTimeout("tcp", route.backend, dnsFrontTimeout)
 	if err != nil {
 		return
 	}

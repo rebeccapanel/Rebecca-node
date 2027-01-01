@@ -33,12 +33,12 @@ type externalProxyManager struct {
 	webInstalling bool
 	runtime       *extraRuntime
 	updateChannel func() string
-	masterDNS     *masterDNSRunner
-	vayDNS        *vayDNSRunner
+	tunnels       map[string]*dnsTunnel
+	fronts        map[string]*dnsFront
 }
 
 func newExternalProxyManager(dataDir string, updateChannel func() string) *externalProxyManager {
-	return &externalProxyManager{dir: filepath.Join(dataDir, "external-proxies"), mtProcesses: map[string]*exec.Cmd{}, updateChannel: updateChannel}
+	return &externalProxyManager{dir: filepath.Join(dataDir, "external-proxies"), mtProcesses: map[string]*exec.Cmd{}, tunnels: map[string]*dnsTunnel{}, fronts: map[string]*dnsFront{}, updateChannel: updateChannel}
 }
 
 func (m *externalProxyManager) Apply(runtimeConfig *extraRuntime) error {
@@ -47,22 +47,22 @@ func (m *externalProxyManager) Apply(runtimeConfig *extraRuntime) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	mt, web, masterDNS := []extraRuntimeInbound{}, []extraRuntimeInbound{}, []extraRuntimeInbound{}
-	vayDNS := []extraRuntimeInbound{}
+	mt, web, tunnels := []extraRuntimeInbound{}, []extraRuntimeInbound{}, []extraRuntimeInbound{}
 	for _, inbound := range runtimeConfig.Inbounds {
-		switch strings.ToLower(strings.TrimSpace(inbound.Protocol)) {
+		protocol := strings.ToLower(strings.TrimSpace(inbound.Protocol))
+		if isDNSTunnelProtocol(protocol) {
+			tunnels = append(tunnels, inbound)
+			continue
+		}
+		switch protocol {
 		case "mtproto":
 			mt = append(mt, inbound)
 		case "web":
 			web = append(web, inbound)
-		case masterDNSProtocol:
-			masterDNS = append(masterDNS, inbound)
-		case vayDNSProtocol, dnsttProtocol:
-			vayDNS = append(vayDNS, inbound)
 		}
 	}
 	m.runtime = runtimeConfig
-	if err := m.applyDNSTunnelsLocked(masterDNS, vayDNS); err != nil {
+	if err := m.applyDNSTunnelsLocked(tunnels); err != nil {
 		return err
 	}
 	if len(web) > 1 {
@@ -427,13 +427,11 @@ func (m *externalProxyManager) State(protocol string) (configured, running int) 
 				running++
 			}
 		}
-	} else if protocol == masterDNSProtocol {
-		if m.masterDNS != nil {
-			running = 1
-		}
-	} else if protocol == vayDNSProtocol || protocol == dnsttProtocol {
-		if m.vayDNS != nil && m.vayDNS.protocol == protocol {
-			running = 1
+	} else if isDNSTunnelProtocol(protocol) {
+		for _, tunnel := range m.tunnels {
+			if tunnel.plan.protocol == protocol {
+				running++
+			}
 		}
 	} else if protocol == "web" && configured > 0 && exec.Command("systemctl", "is-active", "--quiet", "tproxy-server").Run() == nil {
 		running = 1

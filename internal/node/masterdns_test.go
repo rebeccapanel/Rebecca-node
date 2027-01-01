@@ -16,7 +16,7 @@ func TestMasterDNSConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := config.toml("192.0.2.1"); !strings.Contains(got, `DOMAIN = ["t.example.com"]`) || !strings.Contains(got, `UDP_HOST = "192.0.2.1"`) {
+	if got := config.toml("192.0.2.1", 53); !strings.Contains(got, `DOMAIN = ["t.example.com"]`) || !strings.Contains(got, `UDP_HOST = "192.0.2.1"`) {
 		t.Fatal(got)
 	}
 	inbound.Settings["domain"] = "a.example.com, b.example.com"
@@ -29,7 +29,7 @@ func TestMasterDNSConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := config.toml("192.0.2.1")
+	got := config.toml("192.0.2.1", 53)
 	for _, want := range []string{`DOMAIN = ["a.example.com","b.example.com"]`, `PROTOCOL_TYPE = "TCP"`, `FORWARD_PORT = 443`, `SUPPORTED_UPLOAD_COMPRESSION_TYPES = [0,1]`, `SESSION_TIMEOUT_SECONDS = 600.0`} {
 		if !strings.Contains(got, want) {
 			t.Fatal(want, got)
@@ -61,11 +61,11 @@ func TestExtractMasterDNSBinary(t *testing.T) {
 	_ = archive.Close()
 	_ = compressed.Close()
 	sum := sha256.Sum256(buffer.Bytes())
-	body, err := extractMasterDNSBinary(buffer.Bytes(), hex.EncodeToString(sum[:]))
+	body, err := extractDNSBinary(buffer.Bytes(), hex.EncodeToString(sum[:]), "MasterDnsVPN_Server")
 	if err != nil || string(body) != "\x7fELFbinary" {
 		t.Fatal(string(body), err)
 	}
-	if _, err := extractMasterDNSBinary(buffer.Bytes(), strings.Repeat("0", 64)); err == nil {
+	if _, err := extractDNSBinary(buffer.Bytes(), strings.Repeat("0", 64), "MasterDnsVPN_Server"); err == nil {
 		t.Fatal("wrong checksum accepted")
 	}
 }

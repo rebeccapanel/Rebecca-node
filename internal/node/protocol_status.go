@@ -155,7 +155,7 @@ func (s *Server) protocolStatuses() []*nodev1.ProtocolStatus {
 		sshConfigured, sshRunning = s.sshProxy.State()
 	}
 	statuses = append(statuses, protocolState("ssh", sshConfigured, sshRunning, ""))
-	for _, protocol := range []string{"mtproto", "web", masterDNSProtocol, vayDNSProtocol, dnsttProtocol} {
+	for _, protocol := range append([]string{"mtproto", "web"}, dnsTunnelProtocols...) {
 		configured, running := 0, 0
 		if s.external != nil {
 			configured, running = s.external.State(protocol)

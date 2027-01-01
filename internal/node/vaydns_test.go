@@ -39,12 +39,13 @@ func dnsTestBackend(t *testing.T, mark byte) string {
 }
 
 func TestDNSFrontRouting(t *testing.T) {
-	front, err := startDNSFront("127.0.0.1:0", []string{"t.example.com"}, dnsTestBackend(t, 't'), dnsTestBackend(t, 'r'), dnsTestBackend(t, 'f'), true)
+	tunnel := dnsTestBackend(t, 't')
+	front, err := startDNSFront("127.0.0.1:0", []dnsRoute{{domain: "example.com", backend: dnsTestBackend(t, 'z')}, {domain: "t.example.com", backend: tunnel}}, dnsTestBackend(t, 'r'), dnsTestBackend(t, 'f'), true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer front.Close()
-	for name, want := range map[string]byte{"abc.T.Example.com": 't', "t.example.com": 't', "nott.example.com": 'r', "example.org": 'r'} {
+	for name, want := range map[string]byte{"abc.T.Example.com": 't', "t.example.com": 't', "nott.example.com": 'z', "example.org": 'r'} {
 		client, err := net.Dial("udp", front.packets.LocalAddr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -69,7 +70,7 @@ func TestDNSFrontRouting(t *testing.T) {
 		t.Fatal("fallback", err)
 	}
 	public := net.ParseIP("203.0.113.7")
-	if front.route("example.org", public) != "" || front.route("a.t.example.com", public) != front.tunnel {
+	if front.route("example.org", public).backend != "" || front.route("a.t.example.com", public).backend != tunnel {
 		t.Fatal("public sources must only reach the tunnel")
 	}
 	reply := dnsRefused(dnsTestQuery("example.org"))
