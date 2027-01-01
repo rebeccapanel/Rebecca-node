@@ -33,10 +33,12 @@ type externalProxyManager struct {
 	webInstalling bool
 	runtime       *extraRuntime
 	updateChannel func() string
+	tunnels       map[string]*dnsTunnel
+	fronts        map[string]*dnsFront
 }
 
 func newExternalProxyManager(dataDir string, updateChannel func() string) *externalProxyManager {
-	return &externalProxyManager{dir: filepath.Join(dataDir, "external-proxies"), mtProcesses: map[string]*exec.Cmd{}, updateChannel: updateChannel}
+	return &externalProxyManager{dir: filepath.Join(dataDir, "external-proxies"), mtProcesses: map[string]*exec.Cmd{}, tunnels: map[string]*dnsTunnel{}, fronts: map[string]*dnsFront{}, updateChannel: updateChannel}
 }
 
 func (m *externalProxyManager) Apply(runtimeConfig *extraRuntime) error {
@@ -45,14 +47,23 @@ func (m *externalProxyManager) Apply(runtimeConfig *extraRuntime) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	mt, web := []extraRuntimeInbound{}, []extraRuntimeInbound{}
+	mt, web, tunnels := []extraRuntimeInbound{}, []extraRuntimeInbound{}, []extraRuntimeInbound{}
 	for _, inbound := range runtimeConfig.Inbounds {
-		switch strings.ToLower(strings.TrimSpace(inbound.Protocol)) {
+		protocol := strings.ToLower(strings.TrimSpace(inbound.Protocol))
+		if isDNSTunnelProtocol(protocol) {
+			tunnels = append(tunnels, inbound)
+			continue
+		}
+		switch protocol {
 		case "mtproto":
 			mt = append(mt, inbound)
 		case "web":
 			web = append(web, inbound)
 		}
+	}
+	m.runtime = runtimeConfig
+	if err := m.applyDNSTunnelsLocked(tunnels); err != nil {
+		return err
 	}
 	if len(web) > 1 {
 		return errors.New("only one WEB proxy inbound is allowed per node")
@@ -413,6 +424,12 @@ func (m *externalProxyManager) State(protocol string) (configured, running int) 
 	if protocol == "mtproto" {
 		for _, process := range m.mtProcesses {
 			if process.Process != nil && processExists(process.Process.Pid) {
+				running++
+			}
+		}
+	} else if isDNSTunnelProtocol(protocol) {
+		for _, tunnel := range m.tunnels {
+			if tunnel.plan.protocol == protocol {
 				running++
 			}
 		}

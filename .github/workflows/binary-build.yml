@@ -19,6 +19,73 @@ permissions:
   contents: write
 
 jobs:
+  build-dnstt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Build the dnstt server from its released Go module
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build dist
+          cd build
+          go mod init dnstt-build
+          go get www.bamsoftware.com/git/dnstt.git/dnstt-server@v1.20260501.0
+          for arch in amd64 arm64; do
+            file="../dist/rebecca-dnstt-server-linux-${arch}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -mod=mod -trimpath -ldflags="-s -w" -o "$file" www.bamsoftware.com/git/dnstt.git/dnstt-server
+            sha256sum "$file" > "${file}.sha256"
+          done
+      - name: Build the Soar server from its released Go module
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p soar-build
+          cd soar-build
+          go mod init soar-build
+          go get github.com/getlantern/soar/cmd/soar-server@v0.2.7
+          for arch in amd64 arm64; do
+            file="../dist/rebecca-soar-server-linux-${arch}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -mod=mod -trimpath -ldflags="-s -w" -o "$file" github.com/getlantern/soar/cmd/soar-server
+            sha256sum "$file" > "${file}.sha256"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rebecca-dnstt
+          path: dist/rebecca-*
+
+  build-slipstream:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Build the Slipstream server from its pinned source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/Mygod/slipstream-rust source
+          git -C source checkout c7b265c11dd13d6dfd601bc81d54d61ee9bdde23
+          git -C source submodule update --init --recursive
+          (cd source && cargo build -p slipstream-server --release --locked --features openssl-vendored)
+          mkdir -p dist
+          file="dist/rebecca-slipstream-server-linux-${{ matrix.arch }}"
+          cp source/target/release/slipstream-server "$file"
+          strip "$file"
+          sha256sum "$file" > "${file}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rebecca-slipstream-${{ matrix.arch }}
+          path: dist/rebecca-*
+
   build-extra-vpn-assets:
     # Pinned companion runtimes are unchanged by node-only dev updates. Keep
     # existing dev assets; rebuild them for releases or an explicit manual run.
@@ -321,6 +388,8 @@ jobs:
   publish-release:
     runs-on: ubuntu-latest
     needs:
+      - build-dnstt
+      - build-slipstream
       - build-extra-vpn-assets
       - build-patched-telemt
       - build-linux
@@ -363,6 +432,8 @@ jobs:
   publish-dev-binaries:
     runs-on: ubuntu-latest
     needs:
+      - build-dnstt
+      - build-slipstream
       - build-extra-vpn-assets
       - build-patched-telemt
       - build-linux
@@ -373,6 +444,7 @@ jobs:
       always() && github.ref == 'refs/heads/dev' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       needs.build-linux.result == 'success' && needs.build-windows-amd64.result == 'success' &&
+      needs.build-dnstt.result == 'success' &&
       (needs.build-extra-vpn-assets.result == 'success' || needs.build-extra-vpn-assets.result == 'skipped') &&
       (needs.build-patched-telemt.result == 'success' || needs.build-patched-telemt.result == 'skipped')
 
@@ -424,6 +496,16 @@ jobs:
             dest="dev-assets/rebecca-${component}-dev-linux-${arch}"
             cp "$file" "$dest"
             sha256sum "$dest" > "${dest}.sha256"
+          done
+
+          for name in dnstt-server soar-server slipstream-server; do
+            for file in release-assets/rebecca-"${name}"-linux-*; do
+              [[ "$file" == *.sha256 ]] && continue
+              arch="${file##*-linux-}"
+              dest="dev-assets/rebecca-${name}-dev-linux-${arch}"
+              cp "$file" "$dest"
+              sha256sum "$dest" > "${dest}.sha256"
+            done
           done
 
           for file in release-assets/rebecca-accel-ppp-linux-*.tar.gz; do
