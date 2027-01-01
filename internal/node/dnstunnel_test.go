@@ -71,9 +71,31 @@ func TestDNSAccessPrefixSet(t *testing.T) {
 	}
 }
 
-func TestDNSFrontBridgesTCPToUDPBackends(t *testing.T) {
+func TestDNSFrontKeepsTCPOffForUDPOnlyTunnels(t *testing.T) {
 	backend := dnsTestBackend(t, 'u')
 	front, err := startDNSFront("127.0.0.1:0", []dnsRoute{{domain: "t.example.com", backend: backend}}, backend, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer front.Close()
+	client, err := net.Dial("tcp", front.listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	query := append([]byte{0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, "\x01t\x07example\x03com\x00\x00\x10\x00\x01"...)
+	if _, err := client.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(query))), query...)); err != nil {
+		t.Fatal(err)
+	}
+	if size, err := client.Read(make([]byte, 16)); err == nil {
+		t.Fatalf("got %d bytes over TCP from a UDP-only tunnel", size)
+	}
+}
+
+func TestDNSFrontBridgesTCPToUDPBackends(t *testing.T) {
+	backend := dnsTestBackend(t, 'u')
+	front, err := startDNSFront("127.0.0.1:0", []dnsRoute{{domain: "t.example.com", backend: backend, bridge: true}}, backend, "", true)
 	if err != nil {
 		t.Fatal(err)
 	}

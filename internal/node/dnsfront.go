@@ -20,7 +20,7 @@ const (
 
 type dnsRoute struct {
 	domain, backend string
-	tcp             bool
+	tcp, bridge     bool
 	allow           func(net.IP) bool
 }
 
@@ -252,6 +252,9 @@ func (f *dnsFront) relayTCP(client net.Conn) {
 				return
 			}
 			relayStreams(client, upstream, dnsFrontIdle)
+			return
+		}
+		if route.backend != "" && !route.bridge {
 			return
 		}
 		var reply []byte

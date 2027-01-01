@@ -181,7 +181,7 @@ func (m *externalProxyManager) startDNSFrontsLocked() error {
 	for _, tag := range tags {
 		tunnel := m.tunnels[tag]
 		for _, domain := range tunnel.plan.domains {
-			routes[tunnel.address] = append(routes[tunnel.address], dnsRoute{domain: strings.TrimSuffix(domain, "."), backend: tunnel.backend, tcp: tunnel.plan.backendTCP, allow: dnsAccessFilter(filepath.Join(m.dir, "access"), tunnel.plan.access)})
+			routes[tunnel.address] = append(routes[tunnel.address], dnsRoute{domain: strings.TrimSuffix(domain, "."), backend: tunnel.backend, tcp: tunnel.plan.backendTCP, bridge: tunnel.plan.tcp, allow: dnsAccessFilter(filepath.Join(m.dir, "access"), tunnel.plan.access)})
 		}
 		if fallbacks[tunnel.address] == "" {
 			fallbacks[tunnel.address] = tunnel.plan.fallback
