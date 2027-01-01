@@ -2,9 +2,13 @@ package node
 
 import (
 	"encoding/base64"
+	"encoding/binary"
+	"io"
+	"net"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDNSTunnelPlans(t *testing.T) {
@@ -55,5 +59,42 @@ func TestDNSTunnelPlans(t *testing.T) {
 	inbounds[3].Settings["allow_ports"] = "80;rm"
 	if _, err := planDNSTunnel(inbounds[3]); err == nil {
 		t.Fatal("bad ports accepted")
+	}
+}
+
+func TestDNSAccessPrefixSet(t *testing.T) {
+	set := newPrefixSet([]string{"2.144.0.0/14", "2a01:5ec0::/29", "0.0.0.0/0", "broken"})
+	for address, want := range map[string]bool{"2.145.1.1": true, "::ffff:2.145.1.1": true, "2a01:5ec0::1": true, "8.8.8.8": false} {
+		if got := set.contains(net.ParseIP(address)); got != want {
+			t.Fatalf("contains(%s) = %v, want %v", address, got, want)
+		}
+	}
+}
+
+func TestDNSFrontBridgesTCPToUDPBackends(t *testing.T) {
+	backend := dnsTestBackend(t, 'u')
+	front, err := startDNSFront("127.0.0.1:0", []dnsRoute{{domain: "t.example.com", backend: backend}}, backend, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer front.Close()
+	client, err := net.Dial("tcp", front.listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	query := append([]byte{0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, "\x01t\x07example\x03com\x00\x00\x10\x00\x01"...)
+	for range 2 {
+		if _, err := client.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(query))), query...)); err != nil {
+			t.Fatal(err)
+		}
+		var length [2]byte
+		if _, err := io.ReadFull(client, length[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(client, make([]byte, binary.BigEndian.Uint16(length[:]))); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

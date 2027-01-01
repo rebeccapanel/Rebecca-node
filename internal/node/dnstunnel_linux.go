@@ -134,7 +134,7 @@ func (m *externalProxyManager) startDNSTunnel(plan dnsTunnelPlan, address, binar
 			return nil, err
 		}
 	}
-	if tunnel.process, err = startDNSProcess(plan.protocol, binary, dir, filepath.Join(dir, "server.log"), args...); err != nil {
+	if tunnel.process, err = startDNSProcess(plan.protocol, binary, dir, filepath.Join(dir, "server.log"), plan.env, args...); err != nil {
 		return nil, err
 	}
 	tunnel.backend = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
@@ -181,7 +181,7 @@ func (m *externalProxyManager) startDNSFrontsLocked() error {
 	for _, tag := range tags {
 		tunnel := m.tunnels[tag]
 		for _, domain := range tunnel.plan.domains {
-			routes[tunnel.address] = append(routes[tunnel.address], dnsRoute{domain: strings.TrimSuffix(domain, "."), backend: tunnel.backend, tcp: tunnel.plan.backendTCP})
+			routes[tunnel.address] = append(routes[tunnel.address], dnsRoute{domain: strings.TrimSuffix(domain, "."), backend: tunnel.backend, tcp: tunnel.plan.backendTCP, allow: dnsAccessFilter(filepath.Join(m.dir, "access"), tunnel.plan.access)})
 		}
 		if fallbacks[tunnel.address] == "" {
 			fallbacks[tunnel.address] = tunnel.plan.fallback

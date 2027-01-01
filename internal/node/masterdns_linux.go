@@ -20,7 +20,7 @@ func (r *masterDNSRunner) shutdown() {
 	<-r.done
 }
 
-func startDNSProcess(label, binary, dir, logPath string, args ...string) (*masterDNSRunner, error) {
+func startDNSProcess(label, binary, dir, logPath string, env []string, args ...string) (*masterDNSRunner, error) {
 	launch := func() (*exec.Cmd, chan error, error) {
 		flags := os.O_CREATE | os.O_APPEND | os.O_WRONLY
 		if info, err := os.Stat(logPath); err == nil && info.Size() > 10<<20 {
@@ -32,6 +32,9 @@ func startDNSProcess(label, binary, dir, logPath string, args ...string) (*maste
 		}
 		command := exec.Command(binary, args...)
 		command.Dir = dir
+		if len(env) > 0 {
+			command.Env = append(os.Environ(), env...)
+		}
 		command.Stdout, command.Stderr = logFile, logFile
 		command.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 		if err := command.Start(); err != nil {

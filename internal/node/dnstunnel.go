@@ -37,6 +37,8 @@ type dnsTunnelPlan struct {
 	upstream, user, password string
 	proxy, tcp, backendTCP   bool
 	fallback                 string
+	access                   string
+	env                      []string
 	render                   func(dir string, port int, upstream string) (map[string][]byte, []string)
 }
 
@@ -163,6 +165,19 @@ func planSoar(inbound extraRuntimeInbound) (dnsTunnelPlan, error) {
 	if verbose, _ := settings["verbose"].(bool); verbose {
 		flags = append(flags, "-v")
 	}
+	disabled, _ := settings["disable_tcp"].(bool)
+	plan.tcp = !disabled
+	if limit := intSetting(settings, "memory_limit_mb", 0); limit > 0 {
+		if limit < 64 {
+			return plan, errors.New("memory limit must be at least 64 MB")
+		}
+		plan.env = []string{"GOMEMLIMIT=" + strconv.Itoa(limit) + "MiB"}
+	}
+	switch plan.access = asString(settings["access"]); plan.access {
+	case "", dnsAccessIran, dnsAccessIranPublic:
+	default:
+		return plan, errors.New("access must be empty, iran or iran_public")
+	}
 	plan.render = func(dir string, port int, _ string) (map[string][]byte, []string) {
 		args := []string{"-zone", domain, "-key-file", filepath.Join(dir, "server.key"), "-listen", net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 		return map[string][]byte{"server.key": []byte(key + "\n")}, append(args, flags...)
@@ -172,7 +187,7 @@ func planSoar(inbound extraRuntimeInbound) (dnsTunnelPlan, error) {
 
 func (p dnsTunnelPlan) fingerprint(address string) (string, error) {
 	files, args := p.render("", 0, p.upstream)
-	encoded, err := json.Marshal([]any{p.protocol, address, p.domains, p.upstream, p.user, p.password, p.tcp, p.fallback, files, args})
+	encoded, err := json.Marshal([]any{p.protocol, address, p.domains, p.upstream, p.user, p.password, p.tcp, p.fallback, p.access, p.env, files, args})
 	return string(encoded), err
 }
 

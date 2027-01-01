@@ -21,6 +21,7 @@ const (
 type dnsRoute struct {
 	domain, backend string
 	tcp             bool
+	allow           func(net.IP) bool
 }
 
 type dnsFront struct {
@@ -83,6 +84,9 @@ func (f *dnsFront) Close() {
 func (f *dnsFront) route(name string, source net.IP) dnsRoute {
 	for _, route := range f.routes {
 		if name == route.domain || strings.HasSuffix(name, "."+route.domain) {
+			if route.allow != nil && !isLocalSource(source) && !route.allow(source) {
+				return dnsRoute{}
+			}
 			return route
 		}
 	}
@@ -171,21 +175,27 @@ func (f *dnsFront) returnFallback(key string, session net.Conn, client net.Addr)
 
 func (f *dnsFront) relayUDP(query []byte, client net.Addr, backend string) {
 	defer func() { <-f.slots }()
+	if reply := exchangeUDP(backend, query); reply != nil {
+		_, _ = f.packets.WriteTo(reply, client)
+	}
+}
+
+func exchangeUDP(backend string, query []byte) []byte {
 	upstream, err := net.Dial("udp", backend)
 	if err != nil {
-		return
+		return nil
 	}
 	defer upstream.Close()
 	_ = upstream.SetDeadline(time.Now().Add(dnsFrontTimeout))
 	if _, err := upstream.Write(query); err != nil {
-		return
+		return nil
 	}
 	reply := make([]byte, 65535)
 	size, err := upstream.Read(reply)
 	if err != nil {
-		return
+		return nil
 	}
-	_, _ = f.packets.WriteTo(reply[:size], client)
+	return reply[:size]
 }
 
 func (f *dnsFront) serveTCP() {
@@ -213,38 +223,47 @@ func (f *dnsFront) relayTCP(client net.Conn) {
 	defer func() { <-f.slots }()
 	defer client.Close()
 	defer context.AfterFunc(f.ctx, func() { _ = client.Close() })()
-	_ = client.SetDeadline(time.Now().Add(dnsFrontTimeout))
-	var length [2]byte
-	if _, err := io.ReadFull(client, length[:]); err != nil {
-		return
-	}
-	query := make([]byte, binary.BigEndian.Uint16(length[:]))
-	if _, err := io.ReadFull(client, query); err != nil {
-		return
-	}
-	name, end, ok := dnsQuestion(query)
 	source, isTCP := client.RemoteAddr().(*net.TCPAddr)
-	if !ok || !isTCP {
+	if !isTCP {
 		return
 	}
-	route := f.route(name, source.IP)
-	if route.backend == "" {
-		reply := dnsRefused(query[:end])
-		_, _ = client.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...))
-		return
+	for {
+		_ = client.SetDeadline(time.Now().Add(dnsFrontTimeout))
+		var length [2]byte
+		if _, err := io.ReadFull(client, length[:]); err != nil {
+			return
+		}
+		query := make([]byte, binary.BigEndian.Uint16(length[:]))
+		if _, err := io.ReadFull(client, query); err != nil {
+			return
+		}
+		name, end, ok := dnsQuestion(query)
+		if !ok {
+			return
+		}
+		route := f.route(name, source.IP)
+		if route.tcp {
+			upstream, err := net.DialTimeout("tcp", route.backend, dnsFrontTimeout)
+			if err != nil {
+				return
+			}
+			defer upstream.Close()
+			if _, err := upstream.Write(append(length[:], query...)); err != nil {
+				return
+			}
+			relayStreams(client, upstream, dnsFrontIdle)
+			return
+		}
+		var reply []byte
+		if route.backend == "" {
+			reply = dnsRefused(query[:end])
+		} else if reply = exchangeUDP(route.backend, query); reply == nil {
+			return
+		}
+		if _, err := client.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...)); err != nil {
+			return
+		}
 	}
-	if !route.tcp {
-		return
-	}
-	upstream, err := net.DialTimeout("tcp", route.backend, dnsFrontTimeout)
-	if err != nil {
-		return
-	}
-	defer upstream.Close()
-	if _, err := upstream.Write(append(length[:], query...)); err != nil {
-		return
-	}
-	relayStreams(client, upstream, dnsFrontIdle)
 }
 
 func relayStreams(left, right net.Conn, idle time.Duration) {
