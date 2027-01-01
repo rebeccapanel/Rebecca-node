@@ -57,7 +57,7 @@ func (m *externalProxyManager) Apply(runtimeConfig *extraRuntime) error {
 			web = append(web, inbound)
 		case masterDNSProtocol:
 			masterDNS = append(masterDNS, inbound)
-		case vayDNSProtocol:
+		case vayDNSProtocol, dnsttProtocol:
 			vayDNS = append(vayDNS, inbound)
 		}
 	}
@@ -431,8 +431,8 @@ func (m *externalProxyManager) State(protocol string) (configured, running int) 
 		if m.masterDNS != nil {
 			running = 1
 		}
-	} else if protocol == vayDNSProtocol {
-		if m.vayDNS != nil {
+	} else if protocol == vayDNSProtocol || protocol == dnsttProtocol {
+		if m.vayDNS != nil && m.vayDNS.protocol == protocol {
 			running = 1
 		}
 	} else if protocol == "web" && configured > 0 && exec.Command("systemctl", "is-active", "--quiet", "tproxy-server").Run() == nil {

@@ -130,3 +130,21 @@ func TestVayDNSConfig(t *testing.T) {
 		t.Fatal(config, err)
 	}
 }
+
+func TestDNSTTConfig(t *testing.T) {
+	inbound := extraRuntimeInbound{Port: 53, Protocol: "dnstt", Settings: map[string]any{
+		"domain": "t.example.com", "private_key": strings.Repeat("ab", 32), "username": "u", "password": "p", "mtu": float64(512),
+	}}
+	config, err := parseVayDNSInbound(inbound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-udp", "127.0.0.1:1", "-privkey-file", "server.key", "-mtu", "512", "t.example.com", "127.0.0.1:2"}
+	if got := config.args("127.0.0.1:1", "server.key", "127.0.0.1:2"); !slices.Equal(got, want) {
+		t.Fatal(got)
+	}
+	inbound.Settings["domain"] = "a.example.com,b.example.com"
+	if _, err := parseVayDNSInbound(inbound); err == nil {
+		t.Fatal("two domains accepted")
+	}
+}

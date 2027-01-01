@@ -14,6 +14,8 @@ import (
 const (
 	vayDNSProtocol = "vaydns"
 	vayDNSVersion  = "v0.4.1"
+	dnsttProtocol  = "dnstt"
+	dnsttVersion   = "v1.20260501.0"
 )
 
 var vayDNSAssets = map[string]struct{ name, sha256 string }{
@@ -30,6 +32,7 @@ var (
 )
 
 type vayDNSConfig struct {
+	protocol                                     string
 	listen, privateKey, upstream, user, password string
 	domains, flags                               []string
 }
@@ -37,6 +40,7 @@ type vayDNSConfig struct {
 func parseVayDNSInbound(inbound extraRuntimeInbound) (vayDNSConfig, error) {
 	settings := inbound.Settings
 	config := vayDNSConfig{
+		protocol:   strings.ToLower(strings.TrimSpace(inbound.Protocol)),
 		listen:     strings.TrimSpace(inbound.Listen),
 		privateKey: strings.TrimSpace(asString(settings["private_key"])),
 	}
@@ -65,6 +69,15 @@ func parseVayDNSInbound(inbound extraRuntimeInbound) (vayDNSConfig, error) {
 			return config, errors.New("the built-in proxy requires a username and password")
 		}
 	}
+	if config.protocol == dnsttProtocol {
+		if len(config.domains) != 1 {
+			return config, errors.New("dnstt supports a single domain")
+		}
+		if mtu := intSetting(settings, "mtu", 0); mtu > 0 {
+			config.flags = []string{"-mtu", strconv.Itoa(mtu)}
+		}
+		return config, nil
+	}
 	level := asString(settings["log_level"])
 	if !slices.Contains([]string{"debug", "info", "warning", "error"}, level) {
 		level = "warning"
@@ -91,6 +104,10 @@ func parseVayDNSInbound(inbound extraRuntimeInbound) (vayDNSConfig, error) {
 }
 
 func (c vayDNSConfig) args(listen, keyFile, upstream string) []string {
+	if c.protocol == dnsttProtocol {
+		args := append([]string{"-udp", listen, "-privkey-file", keyFile}, c.flags...)
+		return append(args, c.domains[0], upstream)
+	}
 	args := []string{"-udp", listen, "-tcp", listen, "-privkey-file", keyFile, "-upstream", upstream}
 	for _, domain := range c.domains {
 		args = append(args, "-domain", domain)

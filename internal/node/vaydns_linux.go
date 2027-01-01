@@ -17,6 +17,7 @@ import (
 )
 
 type vayDNSRunner struct {
+	protocol    string
 	fingerprint string
 	process     *masterDNSRunner
 	front       *dnsFront
@@ -41,8 +42,10 @@ func (m *externalProxyManager) applyDNSTunnelsLocked(masterDNS, vayDNS []extraRu
 	}
 	if len(vayDNS) == 0 {
 		m.stopVayDNSLocked()
-		if err := os.RemoveAll(filepath.Join(m.dir, vayDNSProtocol, "config")); err != nil {
-			return err
+		for _, protocol := range []string{vayDNSProtocol, dnsttProtocol} {
+			if err := os.RemoveAll(filepath.Join(m.dir, protocol, "config")); err != nil {
+				return err
+			}
 		}
 	}
 	if err := m.applyMasterDNSLocked(masterDNS); err != nil {
@@ -50,7 +53,7 @@ func (m *externalProxyManager) applyDNSTunnelsLocked(masterDNS, vayDNS []extraRu
 	}
 	if len(vayDNS) == 1 {
 		if err := m.applyVayDNSLocked(vayDNS[0]); err != nil {
-			return fmt.Errorf("VayDNS: %w", err)
+			return fmt.Errorf("%s: %w", vayDNS[0].Protocol, err)
 		}
 	}
 	return nil
@@ -65,7 +68,7 @@ func (m *externalProxyManager) applyVayDNSLocked(inbound extraRuntimeInbound) er
 	if err != nil {
 		return err
 	}
-	encoded, err := json.Marshal([]any{address, config.privateKey, config.upstream, config.user, config.password, config.domains, config.flags})
+	encoded, err := json.Marshal([]any{config.protocol, address, config.privateKey, config.upstream, config.user, config.password, config.domains, config.flags})
 	if err != nil {
 		return err
 	}
@@ -73,8 +76,13 @@ func (m *externalProxyManager) applyVayDNSLocked(inbound extraRuntimeInbound) er
 	if m.vayDNS != nil && m.vayDNS.fingerprint == fingerprint {
 		return nil
 	}
-	dir := filepath.Join(m.dir, vayDNSProtocol)
-	binary, err := ensureVayDNSBinary(dir)
+	dir := filepath.Join(m.dir, config.protocol)
+	var binary string
+	if config.protocol == dnsttProtocol {
+		binary, err = m.ensureDNSTTBinary(dir)
+	} else {
+		binary, err = ensureVayDNSBinary(dir)
+	}
 	if err != nil {
 		return err
 	}
@@ -87,7 +95,7 @@ func (m *externalProxyManager) applyVayDNSLocked(inbound extraRuntimeInbound) er
 	if err := writeFileAtomic(keyFile, []byte(config.privateKey+"\n"), 0o600); err != nil {
 		return err
 	}
-	runner := &vayDNSRunner{fingerprint: fingerprint}
+	runner := &vayDNSRunner{protocol: config.protocol, fingerprint: fingerprint}
 	started := false
 	defer func() {
 		if !started {
@@ -107,7 +115,7 @@ func (m *externalProxyManager) applyVayDNSLocked(inbound extraRuntimeInbound) er
 	}
 	backend := reserved.Addr().String()
 	_ = reserved.Close()
-	if runner.process, err = startDNSProcess("VayDNS", binary, configDir, filepath.Join(dir, "server.log"), config.args(backend, keyFile, upstream)...); err != nil {
+	if runner.process, err = startDNSProcess(config.protocol, binary, configDir, filepath.Join(dir, "server.log"), config.args(backend, keyFile, upstream)...); err != nil {
 		return err
 	}
 	public := net.JoinHostPort(address, "53")
@@ -149,4 +157,16 @@ func ensureVayDNSBinary(dir string) (string, error) {
 		return "", err
 	}
 	return binary, nil
+}
+
+func (m *externalProxyManager) ensureDNSTTBinary(dir string) (string, error) {
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		return "", errors.New("dnstt requires a Linux amd64 or arm64 node")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	binary := filepath.Join(dir, "server-"+dnsttVersion)
+	installer := &extraVPNManager{updateChannel: m.updateChannel}
+	return binary, installer.installAsset("dnstt-server", binary, 1<<20, 50<<20)
 }
