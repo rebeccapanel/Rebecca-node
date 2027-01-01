@@ -1,0 +1,99 @@
+package node
+
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+const (
+	vayDNSProtocol = "vaydns"
+	vayDNSVersion  = "v0.4.1"
+)
+
+var vayDNSAssets = map[string]struct{ name, sha256 string }{
+	"amd64": {"vaydns-server-linux-amd64", "2192ac845617a451a00f69a494cdc340e50bc81dab785b6884ccda1ec43dd25b"},
+	"arm64": {"vaydns-server-linux-arm64", "6446285098c9af97e3fa398d50153db89835b2e94108ca3b3633d36ef6857eba"},
+}
+
+var (
+	vayDNSOptionLine = regexp.MustCompile(`^([a-z][a-z0-9-]*)\s*=\s*([A-Za-z0-9]+)$`)
+	vayDNSExtraFlags = []string{
+		"clientid-size", "idle-timeout", "keepalive", "kcp-window-size",
+		"max-silent-memory", "queue-overflow", "queue-size", "record-type",
+	}
+)
+
+type vayDNSConfig struct {
+	listen, privateKey, upstream, user, password string
+	domains, flags                               []string
+}
+
+func parseVayDNSInbound(inbound extraRuntimeInbound) (vayDNSConfig, error) {
+	settings := inbound.Settings
+	config := vayDNSConfig{
+		listen:     strings.TrimSpace(inbound.Listen),
+		privateKey: strings.TrimSpace(asString(settings["private_key"])),
+	}
+	if inbound.Port != masterDNSPort {
+		return config, fmt.Errorf("port must be %d", masterDNSPort)
+	}
+	for _, domain := range strings.Split(strings.ToLower(asString(settings["domain"])), ",") {
+		domain = strings.TrimSpace(domain)
+		if domain == "" || strings.HasPrefix(domain, "-") || strings.ContainsAny(domain, " \r\n") {
+			return config, errors.New("a valid domain is required")
+		}
+		config.domains = append(config.domains, domain)
+	}
+	if key, err := hex.DecodeString(config.privateKey); err != nil || len(key) != 32 {
+		return config, errors.New("private key must contain 64 hexadecimal characters")
+	}
+	if asString(settings["upstream_mode"]) == "custom" {
+		config.upstream = strings.TrimSpace(asString(settings["upstream"]))
+		host, port, err := net.SplitHostPort(config.upstream)
+		if number, _ := strconv.Atoi(port); err != nil || host == "" || number < 1 || number > 65535 {
+			return config, errors.New("upstream must be host:port")
+		}
+	} else {
+		config.user, config.password = asString(settings["username"]), asString(settings["password"])
+		if config.user == "" || config.password == "" || len(config.user) > 255 || len(config.password) > 255 {
+			return config, errors.New("the built-in proxy requires a username and password")
+		}
+	}
+	level := asString(settings["log_level"])
+	if !slices.Contains([]string{"debug", "info", "warning", "error"}, level) {
+		level = "warning"
+	}
+	config.flags = []string{"-log-level", level}
+	if mtu := intSetting(settings, "mtu", 0); mtu > 0 {
+		config.flags = append(config.flags, "-mtu", strconv.Itoa(mtu))
+	}
+	if compat, _ := settings["dnstt_compat"].(bool); compat {
+		config.flags = append(config.flags, "-dnstt-compat")
+	}
+	for _, line := range strings.Split(asString(settings["extra_options"]), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		match := vayDNSOptionLine.FindStringSubmatch(line)
+		if match == nil || !slices.Contains(vayDNSExtraFlags, match[1]) {
+			return config, fmt.Errorf("invalid extra option %q", line)
+		}
+		config.flags = append(config.flags, "-"+match[1], match[2])
+	}
+	return config, nil
+}
+
+func (c vayDNSConfig) args(listen, keyFile, upstream string) []string {
+	args := []string{"-udp", listen, "-tcp", listen, "-privkey-file", keyFile, "-upstream", upstream}
+	for _, domain := range c.domains {
+		args = append(args, "-domain", domain)
+	}
+	return append(args, c.flags...)
+}

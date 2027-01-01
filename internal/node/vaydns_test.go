@@ -1,0 +1,132 @@
+package node
+
+import (
+	"encoding/binary"
+	"io"
+	"net"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func dnsTestQuery(name string) []byte {
+	query := []byte{0x12, 0x34, 0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	for _, label := range strings.Split(name, ".") {
+		query = append(append(query, byte(len(label))), label...)
+	}
+	return append(query, 0, 0, 16, 0, 1)
+}
+
+func dnsTestBackend(t *testing.T, mark byte) string {
+	t.Helper()
+	server, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	go func() {
+		buffer := make([]byte, 512)
+		for {
+			_, client, err := server.ReadFrom(buffer)
+			if err != nil {
+				return
+			}
+			_, _ = server.WriteTo([]byte{mark}, client)
+		}
+	}()
+	return server.LocalAddr().String()
+}
+
+func TestDNSFrontRouting(t *testing.T) {
+	front, err := startDNSFront("127.0.0.1:0", []string{"t.example.com"}, dnsTestBackend(t, 't'), dnsTestBackend(t, 'r'))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer front.Close()
+	for name, want := range map[string]byte{"abc.T.Example.com": 't', "t.example.com": 't', "nott.example.com": 'r', "example.org": 'r'} {
+		client, err := net.Dial("udp", front.packets.LocalAddr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = client.Write(dnsTestQuery(name))
+		reply := make([]byte, 16)
+		if _, err := client.Read(reply); err != nil || reply[0] != want {
+			t.Fatal(name, reply[0], err)
+		}
+		_ = client.Close()
+	}
+	public := net.ParseIP("203.0.113.7")
+	if front.route("example.org", public) != "" || front.route("a.t.example.com", public) != front.tunnel {
+		t.Fatal("public sources must only reach the tunnel")
+	}
+	reply := dnsRefused(dnsTestQuery("example.org"))
+	if reply[3]&0x0f != 5 || reply[2]&0x80 == 0 || binary.BigEndian.Uint16(reply) != 0x1234 {
+		t.Fatal(reply)
+	}
+}
+
+func TestLocalSocksRefusesLocalTargets(t *testing.T) {
+	server, err := startLocalSocks("user", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	for password, want := range map[string]byte{"secret": 2, "wrong!": 1} {
+		client, err := net.Dial("tcp", server.listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = client.Write([]byte{5, 1, 2})
+		method := make([]byte, 2)
+		if _, err := io.ReadFull(client, method); err != nil || method[1] != 2 {
+			t.Fatal(method, err)
+		}
+		_, _ = client.Write(append(append([]byte{1, 4}, "user\x06"...), password...))
+		status := make([]byte, 2)
+		if _, err := io.ReadFull(client, status); err != nil {
+			t.Fatal(err)
+		}
+		if password == "secret" {
+			_, _ = client.Write([]byte{5, 1, 0, 1, 127, 0, 0, 1, 0, 80})
+			if _, err := io.ReadFull(client, status); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if status[1] != want {
+			t.Fatal(password, status)
+		}
+		_ = client.Close()
+	}
+	for _, address := range []string{"10.0.0.1", "169.254.169.254", "100.64.0.1", "::1", "0.0.0.0"} {
+		if isPublicTarget(net.ParseIP(address)) {
+			t.Fatal(address)
+		}
+	}
+}
+
+func TestVayDNSConfig(t *testing.T) {
+	inbound := extraRuntimeInbound{Port: 53, Settings: map[string]any{
+		"domain": "t.example.com", "private_key": strings.Repeat("ab", 32), "username": "u", "password": "p", "extra_options": "queue-size = 1024",
+	}}
+	config, err := parseVayDNSInbound(inbound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := config.args("127.0.0.1:1", "server.key", "127.0.0.1:2")
+	if !slices.Contains(args, "-queue-size") || !slices.Contains(args, "t.example.com") {
+		t.Fatal(args)
+	}
+	inbound.Settings["extra_options"] = "upstream = x"
+	if _, err := parseVayDNSInbound(inbound); err == nil {
+		t.Fatal("managed flag accepted")
+	}
+	inbound.Settings["extra_options"] = ""
+	inbound.Settings["upstream_mode"] = "custom"
+	inbound.Settings["upstream"] = "127.0.0.1:1080"
+	if config, err = parseVayDNSInbound(inbound); err != nil || config.upstream != "127.0.0.1:1080" || config.user != "" {
+		t.Fatal(config, err)
+	}
+}

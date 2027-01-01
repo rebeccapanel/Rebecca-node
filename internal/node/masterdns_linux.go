@@ -67,7 +67,8 @@ func (m *externalProxyManager) applyMasterDNSLocked(inbounds []extraRuntimeInbou
 	if err := writeFileAtomic(filepath.Join(configDir, "encrypt_key.txt"), []byte(config.key), 0o600); err != nil {
 		return err
 	}
-	runner, err := startMasterDNS(binary, configDir, filepath.Join(dir, "server.log"))
+	runner, err := startDNSProcess("MasterDNS", binary, configDir, filepath.Join(dir, "server.log"),
+		"-config", filepath.Join(configDir, "server_config.toml"), "-nowait")
 	if err != nil {
 		return err
 	}
@@ -109,7 +110,7 @@ func ensureMasterDNSBinary(dir string) (string, error) {
 	return binary, nil
 }
 
-func startMasterDNS(binary, dir, logPath string) (*masterDNSRunner, error) {
+func startDNSProcess(label, binary, dir, logPath string, args ...string) (*masterDNSRunner, error) {
 	launch := func() (*exec.Cmd, chan error, error) {
 		flags := os.O_CREATE | os.O_APPEND | os.O_WRONLY
 		if info, err := os.Stat(logPath); err == nil && info.Size() > 10<<20 {
@@ -119,13 +120,13 @@ func startMasterDNS(binary, dir, logPath string) (*masterDNSRunner, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		command := exec.Command(binary, "-config", filepath.Join(dir, "server_config.toml"), "-nowait")
+		command := exec.Command(binary, args...)
 		command.Dir = dir
 		command.Stdout, command.Stderr = logFile, logFile
 		command.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 		if err := command.Start(); err != nil {
 			_ = logFile.Close()
-			return nil, nil, fmt.Errorf("start MasterDNS: %w", err)
+			return nil, nil, fmt.Errorf("start %s: %w", label, err)
 		}
 		exited := make(chan error, 1)
 		go func() {
@@ -141,7 +142,7 @@ func startMasterDNS(binary, dir, logPath string) (*masterDNSRunner, error) {
 	}
 	select {
 	case err := <-exited:
-		return nil, fmt.Errorf("MasterDNS stopped right after start, see %s: %v", logPath, err)
+		return nil, fmt.Errorf("%s stopped right after start, see %s: %v", label, logPath, err)
 	case <-time.After(time.Second):
 	}
 	runner := &masterDNSRunner{stop: make(chan struct{}), done: make(chan struct{})}

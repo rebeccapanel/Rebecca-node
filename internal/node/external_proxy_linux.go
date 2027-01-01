@@ -34,6 +34,7 @@ type externalProxyManager struct {
 	runtime       *extraRuntime
 	updateChannel func() string
 	masterDNS     *masterDNSRunner
+	vayDNS        *vayDNSRunner
 }
 
 func newExternalProxyManager(dataDir string, updateChannel func() string) *externalProxyManager {
@@ -47,6 +48,7 @@ func (m *externalProxyManager) Apply(runtimeConfig *extraRuntime) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	mt, web, masterDNS := []extraRuntimeInbound{}, []extraRuntimeInbound{}, []extraRuntimeInbound{}
+	vayDNS := []extraRuntimeInbound{}
 	for _, inbound := range runtimeConfig.Inbounds {
 		switch strings.ToLower(strings.TrimSpace(inbound.Protocol)) {
 		case "mtproto":
@@ -55,11 +57,13 @@ func (m *externalProxyManager) Apply(runtimeConfig *extraRuntime) error {
 			web = append(web, inbound)
 		case masterDNSProtocol:
 			masterDNS = append(masterDNS, inbound)
+		case vayDNSProtocol:
+			vayDNS = append(vayDNS, inbound)
 		}
 	}
 	m.runtime = runtimeConfig
-	if err := m.applyMasterDNSLocked(masterDNS); err != nil {
-		return fmt.Errorf("MasterDNS: %w", err)
+	if err := m.applyDNSTunnelsLocked(masterDNS, vayDNS); err != nil {
+		return err
 	}
 	if len(web) > 1 {
 		return errors.New("only one WEB proxy inbound is allowed per node")
@@ -425,6 +429,10 @@ func (m *externalProxyManager) State(protocol string) (configured, running int) 
 		}
 	} else if protocol == masterDNSProtocol {
 		if m.masterDNS != nil {
+			running = 1
+		}
+	} else if protocol == vayDNSProtocol {
+		if m.vayDNS != nil {
 			running = 1
 		}
 	} else if protocol == "web" && configured > 0 && exec.Command("systemctl", "is-active", "--quiet", "tproxy-server").Run() == nil {

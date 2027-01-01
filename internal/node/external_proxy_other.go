@@ -13,8 +13,8 @@ func newExternalProxyManager(string, func() string) *externalProxyManager {
 func (*externalProxyManager) Apply(runtimeConfig *extraRuntime) error {
 	if runtimeConfig != nil {
 		for _, inbound := range runtimeConfig.Inbounds {
-			if inbound.Protocol == "mtproto" || inbound.Protocol == "web" || inbound.Protocol == masterDNSProtocol {
-				return errors.New("MTProxy, WEB proxy and MasterDNS are available only on Linux nodes")
+			if inbound.Protocol == "mtproto" || inbound.Protocol == "web" || inbound.Protocol == masterDNSProtocol || inbound.Protocol == vayDNSProtocol {
+				return errors.New("MTProxy, WEB proxy, MasterDNS and VayDNS are available only on Linux nodes")
 			}
 		}
 	}
