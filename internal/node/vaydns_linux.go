@@ -68,7 +68,7 @@ func (m *externalProxyManager) applyVayDNSLocked(inbound extraRuntimeInbound) er
 	if err != nil {
 		return err
 	}
-	encoded, err := json.Marshal([]any{config.protocol, address, config.privateKey, config.upstream, config.user, config.password, config.domains, config.flags})
+	encoded, err := json.Marshal([]any{config.protocol, address, config.privateKey, config.upstream, config.user, config.password, config.domains, config.flags, config.fallback, config.noTCP})
 	if err != nil {
 		return err
 	}
@@ -119,7 +119,7 @@ func (m *externalProxyManager) applyVayDNSLocked(inbound extraRuntimeInbound) er
 		return err
 	}
 	public := net.JoinHostPort(address, "53")
-	if runner.front, err = startDNSFront(public, config.domains, backend, dnsResolvedAddress); err != nil {
+	if runner.front, err = startDNSFront(public, config.domains, backend, dnsResolvedAddress, config.fallback, !config.noTCP); err != nil {
 		return fmt.Errorf("port 53 on %s is not available: %w", address, err)
 	}
 	started = true

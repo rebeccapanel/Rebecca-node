@@ -39,7 +39,7 @@ func dnsTestBackend(t *testing.T, mark byte) string {
 }
 
 func TestDNSFrontRouting(t *testing.T) {
-	front, err := startDNSFront("127.0.0.1:0", []string{"t.example.com"}, dnsTestBackend(t, 't'), dnsTestBackend(t, 'r'))
+	front, err := startDNSFront("127.0.0.1:0", []string{"t.example.com"}, dnsTestBackend(t, 't'), dnsTestBackend(t, 'r'), dnsTestBackend(t, 'f'), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +56,17 @@ func TestDNSFrontRouting(t *testing.T) {
 			t.Fatal(name, reply[0], err)
 		}
 		_ = client.Close()
+	}
+	other, err := net.Dial("udp", front.packets.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	_ = other.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = other.Write([]byte("not dns"))
+	answer := make([]byte, 16)
+	if _, err := other.Read(answer); err != nil || answer[0] != 'f' {
+		t.Fatal("fallback", err)
 	}
 	public := net.ParseIP("203.0.113.7")
 	if front.route("example.org", public) != "" || front.route("a.t.example.com", public) != front.tunnel {
@@ -119,6 +130,15 @@ func TestVayDNSConfig(t *testing.T) {
 	if !slices.Contains(args, "-queue-size") || !slices.Contains(args, "t.example.com") {
 		t.Fatal(args)
 	}
+	inbound.Settings["disable_tcp"] = true
+	if config, err = parseVayDNSInbound(inbound); err != nil || !slices.Contains(config.args("a:1", "k", "b:2"), "none") {
+		t.Fatal(config, err)
+	}
+	inbound.Settings["fallback"] = "127.0.0.1:53"
+	if _, err := parseVayDNSInbound(inbound); err == nil {
+		t.Fatal("looping fallback accepted")
+	}
+	delete(inbound.Settings, "fallback")
 	inbound.Settings["extra_options"] = "upstream = x"
 	if _, err := parseVayDNSInbound(inbound); err == nil {
 		t.Fatal("managed flag accepted")

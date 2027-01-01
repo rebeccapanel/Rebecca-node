@@ -26,34 +26,50 @@ type dnsFront struct {
 	stop             context.CancelFunc
 	ctx              context.Context
 	wg               sync.WaitGroup
+	fallback         string
+	mu               sync.Mutex
+	sessions         map[string]net.Conn
 }
 
-func startDNSFront(address string, domains []string, tunnel, resolver string) (*dnsFront, error) {
+func startDNSFront(address string, domains []string, tunnel, resolver, fallback string, tcp bool) (*dnsFront, error) {
 	packets, err := net.ListenPacket("udp", address)
 	if err != nil {
 		return nil, err
 	}
-	listener, err := net.Listen("tcp", packets.LocalAddr().String())
-	if err != nil {
-		_ = packets.Close()
-		return nil, err
+	var listener net.Listener
+	if tcp {
+		if listener, err = net.Listen("tcp", packets.LocalAddr().String()); err != nil {
+			_ = packets.Close()
+			return nil, err
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	front := &dnsFront{
 		domains: domains, tunnel: tunnel, resolver: resolver, packets: packets, listener: listener,
 		slots: make(chan struct{}, dnsFrontMaxInflight), ctx: ctx, stop: cancel,
+		fallback: fallback, sessions: map[string]net.Conn{},
 	}
-	front.wg.Add(2)
+	front.wg.Add(1)
 	go front.serveUDP()
-	go front.serveTCP()
+	if listener != nil {
+		front.wg.Add(1)
+		go front.serveTCP()
+	}
 	return front, nil
 }
 
 func (f *dnsFront) Close() {
 	f.stop()
 	_ = f.packets.Close()
-	_ = f.listener.Close()
+	if f.listener != nil {
+		_ = f.listener.Close()
+	}
 	f.wg.Wait()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, session := range f.sessions {
+		_ = session.Close()
+	}
 }
 
 func (f *dnsFront) route(name string, source net.IP) string {
@@ -81,7 +97,11 @@ func (f *dnsFront) serveUDP() {
 		}
 		name, end, ok := dnsQuestion(buffer[:size])
 		source, isUDP := client.(*net.UDPAddr)
-		if !ok || !isUDP {
+		if !isUDP {
+			continue
+		}
+		if !ok {
+			f.forwardFallback(buffer[:size], client)
 			continue
 		}
 		backend := f.route(name, source.IP)
@@ -96,6 +116,48 @@ func (f *dnsFront) serveUDP() {
 		}
 		query := append([]byte(nil), buffer[:size]...)
 		go f.relayUDP(query, client, backend)
+	}
+}
+
+func (f *dnsFront) forwardFallback(packet []byte, client net.Addr) {
+	if f.fallback == "" {
+		return
+	}
+	key := client.String()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	session := f.sessions[key]
+	if session == nil {
+		if len(f.sessions) >= dnsFrontMaxInflight {
+			return
+		}
+		var err error
+		if session, err = net.Dial("udp", f.fallback); err != nil {
+			return
+		}
+		f.sessions[key] = session
+		go f.returnFallback(key, session, client)
+	}
+	_ = session.SetReadDeadline(time.Now().Add(dnsFrontIdle))
+	_, _ = session.Write(packet)
+}
+
+func (f *dnsFront) returnFallback(key string, session net.Conn, client net.Addr) {
+	defer func() {
+		_ = session.Close()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.sessions[key] == session {
+			delete(f.sessions, key)
+		}
+	}()
+	reply := make([]byte, 65535)
+	for {
+		size, err := session.Read(reply)
+		if err != nil {
+			return
+		}
+		_, _ = f.packets.WriteTo(reply[:size], client)
 	}
 }
 

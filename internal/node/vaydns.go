@@ -35,6 +35,8 @@ type vayDNSConfig struct {
 	protocol                                     string
 	listen, privateKey, upstream, user, password string
 	domains, flags                               []string
+	fallback                                     string
+	noTCP                                        bool
 }
 
 func parseVayDNSInbound(inbound extraRuntimeInbound) (vayDNSConfig, error) {
@@ -78,6 +80,13 @@ func parseVayDNSInbound(inbound extraRuntimeInbound) (vayDNSConfig, error) {
 		}
 		return config, nil
 	}
+	config.noTCP, _ = settings["disable_tcp"].(bool)
+	if config.fallback = strings.TrimSpace(asString(settings["fallback"])); config.fallback != "" {
+		host, port, err := net.SplitHostPort(config.fallback)
+		if number, _ := strconv.Atoi(port); err != nil || host == "" || number < 1 || number > 65535 || number == masterDNSPort {
+			return config, errors.New("fallback must be host:port on a port other than 53")
+		}
+	}
 	level := asString(settings["log_level"])
 	if !slices.Contains([]string{"debug", "info", "warning", "error"}, level) {
 		level = "warning"
@@ -108,7 +117,11 @@ func (c vayDNSConfig) args(listen, keyFile, upstream string) []string {
 		args := append([]string{"-udp", listen, "-privkey-file", keyFile}, c.flags...)
 		return append(args, c.domains[0], upstream)
 	}
-	args := []string{"-udp", listen, "-tcp", listen, "-privkey-file", keyFile, "-upstream", upstream}
+	tcp := listen
+	if c.noTCP {
+		tcp = "none"
+	}
+	args := []string{"-udp", listen, "-tcp", tcp, "-privkey-file", keyFile, "-upstream", upstream}
 	for _, domain := range c.domains {
 		args = append(args, "-domain", domain)
 	}
