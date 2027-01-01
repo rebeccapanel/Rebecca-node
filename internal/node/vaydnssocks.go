@@ -14,20 +14,20 @@ import (
 const socksMaxConnections = 4096
 
 type localSocks struct {
-	user, password string
-	listener       net.Listener
-	slots          chan struct{}
-	ctx            context.Context
-	stop           context.CancelFunc
+	logins   []dnsLogin
+	listener net.Listener
+	slots    chan struct{}
+	ctx      context.Context
+	stop     context.CancelFunc
 }
 
-func startLocalSocks(user, password string) (*localSocks, error) {
+func startLocalSocks(logins []dnsLogin) (*localSocks, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	server := &localSocks{user: user, password: password, listener: listener, slots: make(chan struct{}, socksMaxConnections), ctx: ctx, stop: cancel}
+	server := &localSocks{logins: logins, listener: listener, slots: make(chan struct{}, socksMaxConnections), ctx: ctx, stop: cancel}
 	go func() {
 		for {
 			connection, err := listener.Accept()
@@ -109,7 +109,11 @@ func (s *localSocks) handshake(client net.Conn) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if subtle.ConstantTimeCompare(user, []byte(s.user))&subtle.ConstantTimeCompare(password, []byte(s.password)) != 1 {
+	valid := 0
+	for _, login := range s.logins {
+		valid |= subtle.ConstantTimeCompare(user, []byte(login.User)) & subtle.ConstantTimeCompare(password, []byte(login.Password))
+	}
+	if valid != 1 {
 		_, _ = client.Write([]byte{1, 1})
 		return "", errors.New("wrong credentials")
 	}

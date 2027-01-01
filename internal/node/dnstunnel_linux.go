@@ -37,6 +37,7 @@ func (m *externalProxyManager) applyDNSTunnelsLocked(inbounds []extraRuntimeInbo
 	plans := make([]dnsTunnelPlan, 0, len(inbounds))
 	addresses := make([]string, 0, len(inbounds))
 	fingerprints := map[string]string{}
+	seen := map[string]bool{}
 	for _, inbound := range inbounds {
 		plan, err := planDNSTunnel(inbound)
 		if err != nil {
@@ -46,17 +47,52 @@ func (m *externalProxyManager) applyDNSTunnelsLocked(inbounds []extraRuntimeInbo
 		if err != nil {
 			return err
 		}
-		if _, exists := fingerprints[plan.tag]; exists {
+		if seen[plan.tag] {
 			return fmt.Errorf("duplicate DNS tunnel tag %q", plan.tag)
 		}
-		if fingerprints[plan.tag], err = plan.fingerprint(address); err != nil {
-			return err
-		}
+		seen[plan.tag] = true
 		plans, addresses = append(plans, plan), append(addresses, address)
 	}
 	if err := checkDNSTunnelDomains(plans, addresses); err != nil {
 		return err
 	}
+	var failures []error
+	sshLogins := map[string]dnsLogin{}
+	for _, plan := range plans {
+		if plan.ssh {
+			for _, login := range plan.logins {
+				if known, exists := sshLogins[login.User]; exists && known.Password != login.Password {
+					return fmt.Errorf("user %q has different passwords in different tunnels", login.User)
+				}
+				sshLogins[login.User] = login
+			}
+		}
+	}
+	union := make([]dnsLogin, 0, len(sshLogins))
+	for _, login := range sshLogins {
+		union = append(union, login)
+	}
+	slices.SortFunc(union, func(a, b dnsLogin) int { return strings.Compare(a.User, b.User) })
+	sshPort, sshErr := syncDNSSSH(union)
+	if sshErr != nil {
+		failures = append(failures, fmt.Errorf("SSH users: %w", sshErr))
+	}
+	usable, usableAddresses := plans[:0:0], addresses[:0:0]
+	for index, plan := range plans {
+		if plan.ssh {
+			if sshErr != nil {
+				continue
+			}
+			plan.upstream = net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort))
+		}
+		fingerprint, err := plan.fingerprint(addresses[index])
+		if err != nil {
+			return err
+		}
+		fingerprints[plan.tag] = fingerprint
+		usable, usableAddresses = append(usable, plan), append(usableAddresses, addresses[index])
+	}
+	plans, addresses = usable, usableAddresses
 	binaries := map[string]string{}
 	for _, plan := range plans {
 		if current := m.tunnels[plan.tag]; current != nil && current.fingerprint == fingerprints[plan.tag] {
@@ -76,7 +112,6 @@ func (m *externalProxyManager) applyDNSTunnelsLocked(inbounds []extraRuntimeInbo
 		current.shutdown()
 		delete(m.tunnels, tag)
 	}
-	var failures []error
 	for index, plan := range plans {
 		if m.tunnels[plan.tag] != nil {
 			continue
@@ -119,7 +154,7 @@ func (m *externalProxyManager) startDNSTunnel(plan dnsTunnelPlan, address, binar
 	upstream := plan.upstream
 	var err error
 	if plan.proxy {
-		if tunnel.proxy, err = startLocalSocks(plan.user, plan.password); err != nil {
+		if tunnel.proxy, err = startLocalSocks(plan.logins); err != nil {
 			return nil, err
 		}
 		upstream = tunnel.proxy.listener.Addr().String()

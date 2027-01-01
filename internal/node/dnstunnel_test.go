@@ -120,3 +120,53 @@ func TestDNSFrontBridgesTCPToUDPBackends(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSTunnelMethods(t *testing.T) {
+	key := strings.Repeat("ab", 32)
+	users := []any{map[string]any{"username": "alice", "password": "pw1"}, map[string]any{"username": "bob", "password": "pw2"}}
+	for _, protocol := range []string{vayDNSProtocol, dnsttProtocol, slipstreamProtocol} {
+		settings := func(extra map[string]any) extraRuntimeInbound {
+			values := map[string]any{"domain": "t.example.com", "private_key": key}
+			for name, value := range extra {
+				values[name] = value
+			}
+			return extraRuntimeInbound{Tag: "x", Protocol: protocol, Port: 53, Settings: values}
+		}
+		plan, err := planDNSTunnel(settings(map[string]any{"method": "ssh", "users": users}))
+		if err != nil || !plan.ssh || plan.proxy || len(plan.logins) != 2 {
+			t.Fatal(protocol, plan.ssh, plan.proxy, err)
+		}
+		plan, err = planDNSTunnel(settings(map[string]any{"method": "socks5", "users": users}))
+		if err != nil || !plan.proxy || plan.ssh {
+			t.Fatal(protocol, err)
+		}
+		plan, err = planDNSTunnel(settings(map[string]any{"method": "xray", "upstream": "127.0.0.1:10808"}))
+		if err != nil || plan.proxy || plan.ssh || plan.upstream != "127.0.0.1:10808" {
+			t.Fatal(protocol, err)
+		}
+		for _, bad := range []map[string]any{
+			{"method": "ssh"},
+			{"method": "ssh", "users": []any{map[string]any{"username": "Root!", "password": "p"}}},
+			{"method": "socks5", "users": []any{map[string]any{"username": "a", "password": "p"}, map[string]any{"username": "a", "password": "q"}}},
+			{"method": "xray"},
+		} {
+			if _, err := planDNSTunnel(settings(bad)); err == nil {
+				t.Fatal(protocol, "accepted", bad)
+			}
+		}
+	}
+	legacy, err := planDNSTunnel(extraRuntimeInbound{Tag: "x", Protocol: vayDNSProtocol, Port: 53, Settings: map[string]any{"domain": "t.example.com", "private_key": key, "username": "u", "password": "p"}})
+	if err != nil || !legacy.proxy || len(legacy.logins) != 1 {
+		t.Fatal("legacy login rejected", err)
+	}
+	master := map[string]any{"domain": "m.example.com", "encryption_key": strings.Repeat("a", 32), "encryption_method": float64(5), "method": "ssh", "users": users}
+	plan, err := planDNSTunnel(extraRuntimeInbound{Tag: "m", Protocol: masterDNSProtocol, Port: 53, Settings: master})
+	if err != nil || !plan.ssh {
+		t.Fatal(err)
+	}
+	files, _ := plan.render("/tmp/x", 5000, "127.0.0.1:22")
+	config := string(files["server_config.toml"])
+	if !strings.Contains(config, `PROTOCOL_TYPE = "TCP"`) || !strings.Contains(config, `FORWARD_PORT = 22`) {
+		t.Fatal(config)
+	}
+}
