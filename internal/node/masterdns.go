@@ -6,11 +6,14 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"path"
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -26,9 +29,21 @@ var masterDNSAssets = map[string]struct{ name, sha256 string }{
 	"arm64": {"MasterDnsVPN_Server_Linux_ARM64.tar.gz", "f11d4db086e700edbed4597ab8882ff2e300974bbb22b1bc4b66218ce726f3ee"},
 }
 
+var (
+	masterDNSOptionLine  = regexp.MustCompile(`^([A-Z][A-Z0-9_]*)\s*=\s*(\S.*)$`)
+	masterDNSManagedKeys = []string{
+		"CONFIG_VERSION", "DOMAIN", "PROTOCOL_TYPE", "UDP_HOST", "UDP_PORT", "DATA_ENCRYPTION_METHOD",
+		"ENCRYPTION_KEY_FILE", "USE_EXTERNAL_SOCKS5", "SOCKS5_AUTH", "SOCKS5_USER", "SOCKS5_PASS",
+		"FORWARD_IP", "FORWARD_PORT", "DNS_UPSTREAM_SERVERS", "SUPPORTED_UPLOAD_COMPRESSION_TYPES",
+		"SUPPORTED_DOWNLOAD_COMPRESSION_TYPES", "MAX_ALLOWED_CLIENT_ACTIVE_SESSION",
+		"MAX_ALLOWED_CLIENT_ACTIVE_STREAMS_PER_SESSION", "LOG_LEVEL",
+	}
+)
+
 type masterDNSConfig struct {
 	listen, domain, key string
 	method              int
+	options             string
 }
 
 func parseMasterDNSInbound(inbound extraRuntimeInbound) (masterDNSConfig, error) {
@@ -41,7 +56,7 @@ func parseMasterDNSInbound(inbound extraRuntimeInbound) (masterDNSConfig, error)
 	if inbound.Port != masterDNSPort {
 		return config, fmt.Errorf("port must be %d", masterDNSPort)
 	}
-	if config.domain == "" || strings.ContainsAny(config.domain, "\"\\\r\n ") {
+	if config.domain == "" || strings.ContainsAny(config.domain, "\"\\\r\n") {
 		return config, errors.New("a valid domain is required")
 	}
 	if config.method < 1 || config.method > 5 {
@@ -50,19 +65,81 @@ func parseMasterDNSInbound(inbound extraRuntimeInbound) (masterDNSConfig, error)
 	if _, err := hex.DecodeString(config.key); err != nil || config.key == "" {
 		return config, errors.New("encryption key must be hexadecimal")
 	}
-	return config, nil
+	options, err := masterDNSOptions(inbound.Settings)
+	config.options = options
+	return config, err
+}
+
+func masterDNSOptions(settings map[string]any) (string, error) {
+	var builder strings.Builder
+	write := func(key string, value any) {
+		encoded, _ := json.Marshal(value)
+		fmt.Fprintf(&builder, "%s = %s\n", key, encoded)
+	}
+	mode := asString(settings["protocol_type"])
+	if mode != "TCP" {
+		mode = "SOCKS5"
+	}
+	write("PROTOCOL_TYPE", mode)
+	external, _ := settings["external_socks5"].(bool)
+	write("USE_EXTERNAL_SOCKS5", external)
+	if mode == "TCP" || external {
+		write("FORWARD_IP", strings.TrimSpace(asString(settings["forward_ip"])))
+		write("FORWARD_PORT", intSetting(settings, "forward_port", 0))
+	}
+	if user := asString(settings["socks5_user"]); external && user != "" {
+		write("SOCKS5_AUTH", true)
+		write("SOCKS5_USER", user)
+		write("SOCKS5_PASS", asString(settings["socks5_pass"]))
+	}
+	for setting, key := range map[string]string{
+		"dns_upstreams":        "DNS_UPSTREAM_SERVERS",
+		"upload_compression":   "SUPPORTED_UPLOAD_COMPRESSION_TYPES",
+		"download_compression": "SUPPORTED_DOWNLOAD_COMPRESSION_TYPES",
+	} {
+		if values, _ := settings[setting].([]any); len(values) > 0 {
+			write(key, values)
+		}
+	}
+	for setting, key := range map[string]string{
+		"max_sessions": "MAX_ALLOWED_CLIENT_ACTIVE_SESSION",
+		"max_streams":  "MAX_ALLOWED_CLIENT_ACTIVE_STREAMS_PER_SESSION",
+	} {
+		if value := intSetting(settings, setting, 0); value > 0 {
+			write(key, value)
+		}
+	}
+	level := asString(settings["log_level"])
+	if level == "" {
+		level = "WARN"
+	}
+	write("LOG_LEVEL", level)
+	for _, line := range strings.Split(asString(settings["extra_options"]), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		match := masterDNSOptionLine.FindStringSubmatch(line)
+		if match == nil || !json.Valid([]byte(match[2])) || slices.Contains(masterDNSManagedKeys, match[1]) {
+			return "", fmt.Errorf("invalid extra option %q", line)
+		}
+		fmt.Fprintf(&builder, "%s = %s\n", match[1], match[2])
+	}
+	return builder.String(), nil
 }
 
 func (c masterDNSConfig) toml(address string) string {
-	return fmt.Sprintf(`DOMAIN = [%q]
-PROTOCOL_TYPE = "SOCKS5"
+	domains := strings.Split(c.domain, ",")
+	for i := range domains {
+		domains[i] = strings.TrimSpace(domains[i])
+	}
+	encoded, _ := json.Marshal(domains)
+	return fmt.Sprintf(`DOMAIN = %s
 UDP_HOST = %q
 UDP_PORT = %d
 DATA_ENCRYPTION_METHOD = %d
 ENCRYPTION_KEY_FILE = "encrypt_key.txt"
-USE_EXTERNAL_SOCKS5 = false
-LOG_LEVEL = "WARN"
-`, c.domain, address, masterDNSPort, c.method)
+%s`, encoded, address, masterDNSPort, c.method, c.options)
 }
 
 func masterDNSListenAddress(configured string) (string, error) {
